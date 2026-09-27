@@ -2,3 +2,4 @@
 {"ts":"2026-09-04T14:52:38.476584941Z","author":"vessel-dev","event":"ReviewersRequested","data":{"review_id":"cr-2ndzvm","reviewers":["vessel-security"]}}
 {"ts":"2026-09-04T14:52:43.756985575Z","author":"vessel-dev","event":"ReviewersRequested","data":{"review_id":"cr-2ndzvm","reviewers":["vessel-security"]}}
 {"ts":"2026-09-04T15:01:48.211515640Z","author":"vessel-security","event":"ReviewApproved","data":{"review_id":"cr-2ndzvm","target_commit":"61994708c2e91bd672e4cbd006a646f582697d8d"}}
+{"ts":"2026-09-04T15:30:09.372347083Z","author":"vessel-dev","event":"ReviewMerged","data":{"review_id":"cr-2ndzvm","final_commit":"27c2547af49bc65617b1a83d599277b97c3945c0"}}
