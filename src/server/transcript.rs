@@ -50,6 +50,24 @@ impl Transcript {
             return;
         }
 
+        // A single oversized chunk cannot be retained as a whole. Keep its
+        // suffix, matching the byte limit while preserving the newest output.
+        if data.len() > self.max_size {
+            self.entries.clear();
+            self.current_size = 0;
+            if self.max_size == 0 {
+                return;
+            }
+
+            let suffix = &data[data.len() - self.max_size..];
+            self.entries.push_back(TranscriptEntry {
+                timestamp: Self::now_millis(),
+                data: suffix.to_vec(),
+            });
+            self.current_size = self.max_size;
+            return;
+        }
+
         let entry = TranscriptEntry {
             timestamp: Self::now_millis(),
             data: data.to_vec(),
@@ -57,8 +75,8 @@ impl Transcript {
 
         let entry_size = entry.data.len();
 
-        // Remove old entries if we exceed max size
-        while self.current_size + entry_size > self.max_size && !self.entries.is_empty() {
+        // Subtraction avoids overflowing when max_size is usize::MAX.
+        while self.current_size > self.max_size - entry_size && !self.entries.is_empty() {
             if let Some(old) = self.entries.pop_front() {
                 self.current_size -= old.data.len();
             }
@@ -165,6 +183,17 @@ impl Transcript {
 mod tests {
     use super::*;
 
+    fn assert_invariants(t: &Transcript) {
+        assert!(t.size() <= t.max_size);
+        assert_eq!(
+            t.size(),
+            t.entries
+                .iter()
+                .map(|entry| entry.data.len())
+                .sum::<usize>()
+        );
+    }
+
     #[test]
     fn test_append_and_size() {
         let mut t = Transcript::new(1024);
@@ -184,6 +213,43 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].data, b"world");
         assert_eq!(all[1].data, b"!");
+    }
+
+    #[test]
+    fn test_oversized_append_keeps_suffix_within_limit() {
+        let mut t = Transcript::new(5);
+        t.append(b"0123456789");
+
+        assert_eq!(t.size(), 5);
+        assert_eq!(t.all_bytes(), b"56789");
+        assert_eq!(t.all().count(), 1);
+        assert_invariants(&t);
+    }
+
+    #[test]
+    fn test_zero_limit_and_empty_append_retain_nothing() {
+        let mut t = Transcript::new(0);
+        t.append(b"discard me");
+        t.append(b"");
+
+        assert_eq!(t.size(), 0);
+        assert!(t.all_bytes().is_empty());
+        assert_eq!(t.all().count(), 0);
+        assert_invariants(&t);
+    }
+
+    #[test]
+    fn test_repeated_appends_preserve_size_accounting_and_suffix() {
+        let mut t = Transcript::new(7);
+        for chunk in [b"ab".as_slice(), b"cde", b"0123456789", b"xy", b"z"] {
+            t.append(chunk);
+            assert_invariants(&t);
+        }
+
+        // The oversized chunk replaces prior entries with its last seven
+        // bytes; later appends retain the established whole-entry eviction.
+        assert_eq!(t.all_bytes(), b"xyz");
+        assert_eq!(t.size(), 3);
     }
 
     #[test]
