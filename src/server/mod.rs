@@ -755,10 +755,16 @@ async fn handle_connection(
         debug!(?request, "Received request");
 
         // Handle attach request specially - it switches to streaming mode
-        if let Request::Attach { id, readonly } = &request {
+        if let Request::Attach {
+            id,
+            readonly,
+            framing,
+        } = &request
+        {
             let attach_result = handle_attach(
                 id.clone(),
                 *readonly,
+                *framing,
                 reader.into_inner(),
                 writer,
                 &manager,
@@ -1330,7 +1336,7 @@ async fn handle_request(
             }
         }
 
-        Request::Attach { id, readonly: _ } => {
+        Request::Attach { id, .. } => {
             // Attach is handled specially in handle_connection
             // If we get here, something went wrong
             let mgr = manager.lock().await;
@@ -1442,6 +1448,7 @@ async fn handle_request(
 async fn handle_attach<W: asupersync::io::AsyncWrite + Unpin>(
     agent_id: String,
     readonly: bool,
+    framing: Option<crate::protocol::AttachFraming>,
     mut reader: OwnedReadHalf,
     mut writer: W,
     manager: &Arc<Mutex<AgentManager>>,
@@ -1480,6 +1487,7 @@ async fn handle_attach<W: asupersync::io::AsyncWrite + Unpin>(
         let response = Response::AttachStarted {
             id: agent_id.clone(),
             size,
+            framing,
         };
         let mut json =
             serde_json::to_string(&response).expect("Response serialization should never fail");
@@ -1509,10 +1517,7 @@ async fn handle_attach<W: asupersync::io::AsyncWrite + Unpin>(
                     // Screen was just cleared, send a simple clear instead of stale content
                     info!("Screen recently cleared, sending clear screen instead of stale render");
                     drop(mgr);
-                    writer
-                        .write_all(b"\x1b[2J\x1b[H") // Clear screen + cursor home
-                        .await
-                        .map_err(ServerError::Io)?;
+                    write_attach_data(&mut writer, b"\x1b[2J\x1b[H", framing).await?;
                     writer.flush().await.map_err(ServerError::Io)?;
                 } else {
                     // Normal case: send full screen render
@@ -1522,10 +1527,7 @@ async fn handle_attach<W: asupersync::io::AsyncWrite + Unpin>(
                         initial_screen.len()
                     );
                     drop(mgr); // Release lock before async write
-                    writer
-                        .write_all(&initial_screen)
-                        .await
-                        .map_err(ServerError::Io)?;
+                    write_attach_data(&mut writer, &initial_screen, framing).await?;
                     writer.flush().await.map_err(ServerError::Io)?;
                     info!("Initial screen render sent");
                 }
@@ -1556,6 +1558,7 @@ async fn handle_attach<W: asupersync::io::AsyncWrite + Unpin>(
         &agent_id,
         incarnation,
         readonly,
+        framing,
         &mut reader,
         &mut writer,
         manager,
@@ -1563,18 +1566,33 @@ async fn handle_attach<W: asupersync::io::AsyncWrite + Unpin>(
     .await;
 
     let end_reason = match &result {
-        Ok(reason) => reason.clone(),
+        Ok(outcome) => outcome.reason.clone(),
         Err(e) => AttachEndReason::Error {
             message: e.to_string(),
         },
     };
     complete_attach(&agent_id, incarnation, &end_reason, manager, event_tx).await;
 
-    let response = Response::AttachEnded { reason: end_reason };
-    let mut json =
-        serde_json::to_string(&response).expect("Response serialization should never fail");
-    json.push('\n');
-    writer.write_all(json.as_bytes()).await.ok();
+    // Publish the known reaped exit before any final socket backpressure. The
+    // bounded tail is still delivered before the terminal frame when possible.
+    if let Ok(outcome) = &result
+        && let Err(error) = write_attach_data(&mut writer, &outcome.final_data, framing).await
+    {
+        debug!(%error, "final attach output delivery failed after reap");
+    }
+
+    if framing.is_some() {
+        let payload = serde_json::to_vec(&end_reason).expect("attach reason serialization");
+        write_attach_frame(&mut writer, crate::attach_stream::END, &payload)
+            .await
+            .ok();
+    } else {
+        let response = Response::AttachEnded { reason: end_reason };
+        let mut json =
+            serde_json::to_string(&response).expect("Response serialization should never fail");
+        json.push('\n');
+        writer.write_all(json.as_bytes()).await.ok();
+    }
 
     info!("Attach ended for agent {}", agent_id);
 
@@ -1733,6 +1751,20 @@ fn terminal_events(manager: &AgentManager, filter: &[String]) -> Vec<AgentEvent>
         .collect()
 }
 
+struct AttachOutcome {
+    reason: AttachEndReason,
+    final_data: Vec<u8>,
+}
+
+impl From<AttachEndReason> for AttachOutcome {
+    fn from(reason: AttachEndReason) -> Self {
+        Self {
+            reason,
+            final_data: Vec::new(),
+        }
+    }
+}
+
 /// Run the attach mode I/O bridge.
 ///
 /// Note on FD safety: We don't pass `pty_fd` as a parameter anymore. Instead, we
@@ -1743,10 +1775,11 @@ async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
     agent_id: &str,
     incarnation: u64,
     readonly: bool,
+    framing: Option<crate::protocol::AttachFraming>,
     reader: &mut OwnedReadHalf,
     writer: &mut W,
     manager: &Arc<Mutex<AgentManager>>,
-) -> Result<AttachEndReason, ServerError> {
+) -> Result<AttachOutcome, ServerError> {
     let mut input_buf = [0u8; 4096];
     let mut output_buf = [0u8; 4096];
 
@@ -1762,7 +1795,7 @@ async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
                     Ok(0) => {
                         // Client disconnected - treat as detach
                         debug!("Client disconnected during attach");
-                        return Ok(AttachEndReason::Detached);
+                        return Ok(AttachEndReason::Detached.into());
                     }
                     Ok(n) => {
                         if !readonly {
@@ -1773,12 +1806,12 @@ async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
                                     warn!("Failed to write to PTY: {e}");
                                     return Ok(AttachEndReason::Error {
                                         message: format!("PTY write error: {e}"),
-                                    });
+                                    }.into());
                                 }
                             } else {
                                 return Ok(AttachEndReason::Error {
                                     message: "agent no longer exists".to_string(),
-                                });
+                                }.into());
                             }
                         }
                         // In readonly mode, discard input (drain buffer to prevent deadlock)
@@ -1797,13 +1830,14 @@ async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
                     // Check for exit
                     if let Ok(Some(code)) = agent.pty.try_wait() {
                         agent.record_exit(code);
-                        return Ok(AttachEndReason::AgentExited { exit_code: Some(code) });
+                        let final_data = drain_attach_output(agent);
+                        return Ok(AttachOutcome { reason: AttachEndReason::AgentExited { exit_code: Some(code) }, final_data });
                     }
 
                     if !agent.is_running() {
                         return Ok(AttachEndReason::AgentExited {
                             exit_code: agent.exit_code(),
-                        });
+                        }.into());
                     }
 
                     // Read from PTY - fd is valid because we hold lock
@@ -1815,7 +1849,7 @@ async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
                             agent.screen.process(data);
                             // Send to client
                             drop(mgr); // Release lock before async write
-                            writer.write_all(data).await.map_err(ServerError::Io)?;
+                            write_attach_data(writer, data, framing).await?;
                         }
                         // No data available (empty read or EAGAIN)
                         Ok(_) | Err(nix::Error::EAGAIN) => {}
@@ -1823,7 +1857,7 @@ async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
                             // PTY closed - agent probably exited
                             if let Ok(Some(code)) = agent.pty.try_wait() {
                                 agent.record_exit(code);
-                                return Ok(AttachEndReason::AgentExited { exit_code: Some(code) });
+                                return Ok(AttachEndReason::AgentExited { exit_code: Some(code) }.into());
                             }
                         }
                         Err(e) => {
@@ -1834,10 +1868,65 @@ async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
                     // Agent was removed
                     return Ok(AttachEndReason::Error {
                         message: "agent no longer exists".to_string(),
-                    });
+                    }.into());
                 }
             }
         }
+    }
+}
+
+/// Drain only already-available bytes after reaping. A descendant can keep the
+/// slave open, so neither an EOF wait nor an unbounded read loop is safe here.
+fn drain_attach_output(agent: &mut Agent) -> Vec<u8> {
+    const BUDGET: usize = 64 * 1024;
+    let mut result = Vec::new();
+    let mut buf = [0u8; 4096];
+    // Both syscall count and bytes are bounded, even if a descendant keeps
+    // producing tiny writes after the direct child has exited.
+    for _ in 0..BUDGET / buf.len() {
+        let available = (BUDGET - result.len()).min(buf.len());
+        match nix::unistd::read(&agent.pty.master, &mut buf[..available]) {
+            Ok(n) if n > 0 => {
+                agent.transcript.append(&buf[..n]);
+                agent.screen.process(&buf[..n]);
+                result.extend_from_slice(&buf[..n]);
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+async fn write_attach_frame<W: asupersync::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    tag: u8,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    if payload.len() > crate::attach_stream::MAX_PAYLOAD {
+        return Err(ServerError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "attach payload exceeds frame limit",
+        )));
+    }
+    writer
+        .write_all(&crate::attach_stream::header(tag, payload.len()))
+        .await
+        .map_err(ServerError::Io)?;
+    writer.write_all(payload).await.map_err(ServerError::Io)
+}
+
+async fn write_attach_data<W: asupersync::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    framing: Option<crate::protocol::AttachFraming>,
+) -> Result<(), ServerError> {
+    if framing.is_some() {
+        for chunk in data.chunks(crate::attach_stream::MAX_PAYLOAD) {
+            write_attach_frame(writer, crate::attach_stream::DATA, chunk).await?;
+        }
+        Ok(())
+    } else {
+        writer.write_all(data).await.map_err(ServerError::Io)
     }
 }
 
@@ -2044,6 +2133,8 @@ mod tests {
         fail_write: Option<usize>,
         fail_flush: bool,
         release: Option<Arc<std::sync::atomic::AtomicBool>>,
+        stall_at_write: Option<usize>,
+        captured: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
     }
 
     /// Bound fixture completion by real time, polling at a finite 10ms cadence.
@@ -2075,6 +2166,9 @@ mod tests {
                 .release
                 .as_ref()
                 .is_some_and(|release| !release.load(std::sync::atomic::Ordering::Acquire))
+                && self
+                    .stall_at_write
+                    .is_none_or(|write| self.writes + 1 >= write)
             {
                 cx.waker().wake_by_ref();
                 return std::task::Poll::Pending;
@@ -2086,6 +2180,12 @@ mod tests {
                     "injected handshake write",
                 ))
             } else {
+                if let Some(captured) = &self.captured {
+                    captured
+                        .lock()
+                        .expect("test writer capture")
+                        .extend_from_slice(bytes);
+                }
                 Ok(bytes.len())
             })
         }
@@ -2114,6 +2214,163 @@ mod tests {
 
     /// Only signal this exact unreaped child; ECHILD means it is already reaped.
     struct AttachChildCleanup(nix::unistd::Pid);
+
+    #[test]
+    fn final_output_write_failure_still_publishes_reaped_exit_once() {
+        run_final_output_fixture(false);
+    }
+
+    #[test]
+    fn final_output_backpressure_cannot_delay_known_exit_publication() {
+        run_final_output_fixture(true);
+    }
+
+    fn run_final_output_fixture(stalled: bool) {
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .build()
+            .expect("final output runtime");
+        let handle = runtime.handle();
+        runtime.block_on(handle.spawn(async move {
+            let command = vec!["sh".into(), "-c".into(), "printf FINAL_BYTE; exit 3".into()];
+            let process = pty::spawn(&command, 24, 80).expect("real final-output child");
+            let _cleanup = AttachChildCleanup(process.pid);
+            // Observe zombie state WITHOUT reaping: the production bridge must
+            // do the real try_wait and record_exit itself. The final bytes are
+            // already queued before either initial-screen or bridge writes.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", process.pid))
+                    .expect("owned child stat");
+                if stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, fields)| fields.starts_with('Z'))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "child zombie deadline");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let agent = Agent::new(
+                "final-failure".into(),
+                command,
+                None,
+                vec![],
+                None,
+                process,
+                24,
+                80,
+                false,
+                false,
+            );
+            let incarnation = agent.incarnation;
+            let manager = Arc::new(Mutex::new(AgentManager::new()));
+            manager.lock().await.add(agent);
+            let socket = std::env::temp_dir().join(format!(
+                "vessel-final-failure-{}-{stalled}.sock",
+                std::process::id()
+            ));
+            let listener = crate::runtime::net::bind_unix_listener(&socket)
+                .await
+                .expect("final-output listener");
+            let _client = UnixStream::connect(&socket)
+                .await
+                .expect("keep input peer alive");
+            let (server, _) = listener.accept().await.expect("server peer");
+            let (reader, _) = server.into_split();
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = HandshakeFailureWriter {
+                writes: 0,
+                fail_write: (!stalled).then_some(4),
+                fail_flush: false,
+                release: stalled.then(|| release.clone()),
+                stall_at_write: Some(4),
+                captured: Some(captured.clone()),
+            };
+            let (tx, mut rx) = broadcast::channel(16);
+            let operation = handle_attach(
+                "final-failure".into(),
+                false,
+                Some(crate::protocol::AttachFraming::LengthPrefixedV1),
+                reader,
+                writer,
+                &manager,
+                &tx,
+            );
+            let observe_exit = async {
+                let event = rx.recv().await.expect("authoritative lifecycle event");
+                assert!(!release.load(std::sync::atomic::Ordering::Acquire));
+                if stalled {
+                    // Only ack plus initial-screen frame have been accepted;
+                    // final DATA remains blocked until the event is observed.
+                    assert!(
+                        !String::from_utf8_lossy(&captured.lock().expect("capture before release"))
+                            .contains("FINAL_BYTE")
+                    );
+                }
+                release.store(true, std::sync::atomic::Ordering::Release);
+                event
+            };
+            let (result, event) = Box::pin(wall_bounded_fixture(
+                futures::future::join(operation, observe_exit),
+                Duration::from_secs(3),
+            ))
+            .await
+            .expect("bridge completion deadline");
+            result.expect("known exit survives failed final data write");
+            let mgr = manager.lock().await;
+            let agent = mgr.get("final-failure").expect("agent retained");
+            assert_eq!(agent.exit_code(), Some(3));
+            assert!(!agent.attached);
+            assert!(String::from_utf8_lossy(&agent.transcript.all_bytes()).contains("FINAL_BYTE"));
+            drop(mgr);
+            assert_eq!(event.incarnation, incarnation);
+            assert!(matches!(
+                event.event,
+                Event::AgentExited {
+                    exit_code: Some(3),
+                    ..
+                }
+            ));
+            assert!(
+                wall_bounded_fixture(rx.recv(), Duration::from_millis(30))
+                    .await
+                    .is_none(),
+                "no duplicate exit"
+            );
+            if stalled {
+                let bytes = captured.lock().expect("captured output");
+                let newline = bytes
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .expect("ack delimiter");
+                let mut input = &bytes[newline + 1..];
+                let mut decoder = crate::attach_stream::Decoder::default();
+                let mut data = Vec::new();
+                let mut end = None;
+                while !input.is_empty() {
+                    match decoder.next(&mut input).expect("valid final wire") {
+                        Some(crate::attach_stream::Frame::Data(bytes)) => {
+                            assert!(end.is_none(), "DATA must precede terminal frame");
+                            data.extend(bytes);
+                        }
+                        Some(crate::attach_stream::Frame::End(reason)) => {
+                            assert!(end.is_none(), "one terminal frame");
+                            end = Some(reason);
+                        }
+                        None => panic!("complete writer capture cannot truncate"),
+                    }
+                }
+                assert!(data.ends_with(b"FINAL_BYTE"));
+                assert!(matches!(
+                    end,
+                    Some(AttachEndReason::AgentExited { exit_code: Some(3) })
+                ));
+            }
+            drop(listener);
+            assert!(!socket.exists(), "listener removes its owned socket");
+        }));
+    }
 
     impl Drop for AttachChildCleanup {
         fn drop(&mut self) {
@@ -2196,7 +2453,16 @@ mod tests {
                     .expect("queue peer input before close");
             }
             drop(client);
-            handle_attach("handshake".into(), false, reader, writer, &manager, &tx).await
+            handle_attach(
+                "handshake".into(),
+                false,
+                None,
+                reader,
+                writer,
+                &manager,
+                &tx,
+            )
+            .await
         } else {
             let injected = HandshakeFailureWriter {
                 writes: 0,
@@ -2207,8 +2473,19 @@ mod tests {
                 },
                 fail_flush: case == 3 || case == 4,
                 release: None,
+                stall_at_write: None,
+                captured: None,
             };
-            handle_attach("handshake".into(), false, reader, injected, &manager, &tx).await
+            handle_attach(
+                "handshake".into(),
+                false,
+                None,
+                reader,
+                injected,
+                &manager,
+                &tx,
+            )
+            .await
         }
         .expect_err("handshake must report its original write failure");
         assert!(
@@ -2360,13 +2637,13 @@ mod tests {
             let (server, _) = listener.accept().await.expect("replacement handshake connection");
             let (reader, _writer) = server.into_split();
             let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let injected = HandshakeFailureWriter { writes: 0, fail_write: Some(1), fail_flush: false, release: Some(release.clone()) };
+            let injected = HandshakeFailureWriter { writes: 0, fail_write: Some(1), fail_flush: false, release: Some(release.clone()), stall_at_write: None, captured: None };
             let (tx, mut rx) = broadcast::channel(2);
             let attach_manager = manager.clone();
             let attach_tx = tx.clone();
             let cx = asupersync::Cx::current().expect("replacement test runtime owner");
             let mut attach = cx.spawn(move |_| async move {
-                handle_attach("replaced".into(), false, reader, injected, &attach_manager, &attach_tx).await
+                handle_attach("replaced".into(), false, None, reader, injected, &attach_manager, &attach_tx).await
             }).expect("spawn attach in current test runtime");
             crate::runtime::time::timeout(Duration::from_secs(3), async {
                 loop {
@@ -2598,8 +2875,8 @@ mod tests {
             let _client = UnixStream::connect(&socket).await.expect("stale attach client");
             let (server, _) = listener.accept().await.expect("stale attach connection");
             let (mut reader, mut writer) = server.into_split();
-            let reason = crate::runtime::time::timeout(Duration::from_secs(5), run_attach_bridge("reused", old_incarnation, false, &mut reader, &mut writer, &manager)).await.expect("stale bridge deadline").expect("stale bridge result");
-            assert!(matches!(reason, AttachEndReason::Error { .. }));
+            let reason = crate::runtime::time::timeout(Duration::from_secs(5), run_attach_bridge("reused", old_incarnation, false, None, &mut reader, &mut writer, &manager)).await.expect("stale bridge deadline").expect("stale bridge result");
+            assert!(matches!(reason.reason, AttachEndReason::Error { .. }));
             assert!(manager.lock().await.get("reused").expect("replacement survives bridge").attached);
             drop(listener);
             assert!(!socket.exists());

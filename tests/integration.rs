@@ -546,6 +546,7 @@ vessel::async_test! {
         let attach_req = Request::Attach {
             id: agent_id.clone(),
             readonly: false,
+            framing: None,
         };
         let mut json = serde_json::to_string(&attach_req).unwrap();
         json.push('\n');
@@ -561,7 +562,7 @@ vessel::async_test! {
 
         let response: Response = serde_json::from_str(&line).expect("parse failed");
         match response {
-            Response::AttachStarted { id, size } => {
+            Response::AttachStarted { id, size, framing: None } => {
                 assert_eq!(id, agent_id);
                 assert_eq!(size, (24, 80));
             }
@@ -648,6 +649,7 @@ vessel::async_test! {
         let attach_req = Request::Attach {
             id: agent_id.clone(),
             readonly: true,
+            framing: None,
         };
         let mut json = serde_json::to_string(&attach_req).unwrap();
         json.push('\n');
@@ -708,6 +710,7 @@ vessel::async_test! {
         let attach_req = Request::Attach {
             id: "nonexistent-agent".into(),
             readonly: false,
+            framing: None,
         };
         let mut json = serde_json::to_string(&attach_req).unwrap();
         json.push('\n');
@@ -784,6 +787,7 @@ vessel::async_test! {
         let attach_req = Request::Attach {
             id: agent_id.clone(),
             readonly: false,
+            framing: None,
         };
         let mut json = serde_json::to_string(&attach_req).unwrap();
         json.push('\n');
@@ -893,6 +897,7 @@ vessel::async_test! {
         let attach_req = Request::Attach {
             id: agent_id.clone(),
             readonly: false,
+            framing: None,
         };
         let mut json = serde_json::to_string(&attach_req).unwrap();
         json.push('\n');

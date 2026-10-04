@@ -7,6 +7,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 pub mod attach;
+mod attach_stream;
 pub mod cli;
 pub mod client;
 pub mod env_inherit;

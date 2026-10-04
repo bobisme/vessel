@@ -2,7 +2,7 @@
 //!
 //! Handles interactive terminal bridging between user TTY and agent PTY.
 
-use crate::protocol::{AttachEndReason, Request, Response};
+use crate::protocol::{AttachEndReason, AttachFraming, Request, Response};
 use crate::runtime::io::{AsyncReadExt, AsyncWriteExt};
 use crate::runtime::net::UnixStream;
 use std::os::fd::{AsFd, OwnedFd};
@@ -196,16 +196,13 @@ pub async fn run_attach(
     agent_id: &str,
     config: AttachConfig,
 ) -> Result<AttachEndReason, AttachError> {
-    use crate::runtime::time::timeout;
-    use std::time::Duration;
-
-    // Limit buffer size to prevent memory exhaustion (16MB should be enough for any screen)
-    const MAX_INITIAL_SCREEN_SIZE: usize = 16 * 1024 * 1024;
+    const MAX_HANDSHAKE: usize = 16 * 1024;
 
     // Send attach request
     let request = Request::Attach {
         id: agent_id.to_string(),
         readonly: config.readonly,
+        framing: Some(AttachFraming::LengthPrefixedV1),
     };
     let mut json =
         serde_json::to_string(&request).expect("Request serialization should never fail");
@@ -223,8 +220,14 @@ pub async fn run_attach(
         if n == 0 {
             return Err(AttachError::ConnectionLost);
         }
+        let json_bytes = buf[..n].iter().position(|&byte| byte == b'\n').unwrap_or(n);
+        if response_buf.len() + json_bytes > MAX_HANDSHAKE {
+            return Err(AttachError::Protocol(
+                "attach handshake exceeds 16 KiB".into(),
+            ));
+        }
         response_buf.extend_from_slice(&buf[..n]);
-        if response_buf.contains(&b'\n') {
+        if json_bytes < n {
             break;
         }
     }
@@ -240,14 +243,19 @@ pub async fn run_attach(
         .map_err(|e| AttachError::Protocol(format!("invalid response: {e}")))?;
 
     // Any bytes after the newline are initial screen data from the server
-    let mut initial_screen_data = if newline_pos + 1 < response_buf.len() {
+    let initial_screen_data = if newline_pos + 1 < response_buf.len() {
         response_buf[newline_pos + 1..].to_vec()
     } else {
         Vec::new()
     };
 
     match response {
-        Response::AttachStarted { id, size } => {
+        Response::AttachStarted { id, size, framing } => {
+            if id != agent_id || framing != Some(AttachFraming::LengthPrefixedV1) {
+                return Err(AttachError::Protocol(
+                    "server did not acknowledge requested agent and attach framing".into(),
+                ));
+            }
             info!("Attached to {} ({}x{})", id, size.1, size.0);
         }
         Response::Error { message } => {
@@ -275,59 +283,8 @@ pub async fn run_attach(
         std::io::stdout().flush().map_err(AttachError::Io)?;
     }
 
-    // Read any additional initial screen data that may arrive
-    // The server sends the screen render after the JSON response
-    // Keep reading until we get no more data (with short timeouts)
-    {
-        let mut extra_buf = vec![0u8; 65536]; // Large buffer for screen data
-
-        // Read in a loop until no more data arrives
-        // Use short timeouts to detect end of initial data
-        loop {
-            // Check size limit before reading more
-            if initial_screen_data.len() >= MAX_INITIAL_SCREEN_SIZE {
-                warn!(
-                    "Initial screen data exceeded {} bytes, truncating",
-                    MAX_INITIAL_SCREEN_SIZE
-                );
-                break;
-            }
-
-            match timeout(Duration::from_millis(100), stream.read(&mut extra_buf)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    initial_screen_data.extend_from_slice(&extra_buf[..n]);
-                    // If we got a full buffer, there might be more
-                    if n < extra_buf.len() {
-                        // Partial read - probably done, but try once more
-                        if let Ok(Ok(n2)) =
-                            timeout(Duration::from_millis(20), stream.read(&mut extra_buf)).await
-                            && n2 > 0
-                        {
-                            initial_screen_data.extend_from_slice(&extra_buf[..n2]);
-                        }
-                        break;
-                    }
-                }
-                _ => break, // Timeout or error - done reading initial data
-            }
-        }
-    }
-
-    // Output any initial screen data
-    if initial_screen_data.is_empty() {
-        info!("No initial screen data received");
-    } else {
-        info!(
-            "Outputting {} bytes of initial screen data",
-            initial_screen_data.len()
-        );
-        std::io::Write::write_all(&mut std::io::stdout(), &initial_screen_data)
-            .map_err(AttachError::Io)?;
-        std::io::Write::flush(&mut std::io::stdout()).map_err(AttachError::Io)?;
-    }
-
     // Run the I/O bridge
-    let result = run_io_bridge(stream, &config).await;
+    let result = run_io_bridge(stream, &config, &initial_screen_data).await;
 
     // Restore cursor visibility in readonly mode
     if config.readonly {
@@ -351,16 +308,27 @@ fn get_terminal_size() -> Option<(u16, u16)> {
 async fn run_io_bridge(
     stream: &mut UnixStream,
     config: &AttachConfig,
+    initial_data: &[u8],
 ) -> Result<AttachEndReason, AttachError> {
     use crate::runtime::io::{stdin, stdout};
     use crate::runtime::signal::{SignalKind, signal};
 
-    let mut stdin = stdin();
     let mut stdout = stdout();
 
     let mut detach_state = DetachState::Normal;
-    let mut input_buf = [0u8; 1024];
     let mut output_buf = [0u8; 4096];
+    let mut decoder = crate::attach_stream::Decoder::default();
+    if let Some(reason) = output_frames(&mut decoder, initial_data, &mut stdout).await? {
+        return Ok(reason);
+    }
+    // Stdin uses an uncancellable blocking read. Keep exactly one pending read
+    // across output and resize wins; readonly mode never polls this future.
+    let read_input = || async {
+        let mut input_buf = [0u8; 1024];
+        let result = stdin().read(&mut input_buf).await;
+        (result, input_buf)
+    };
+    let mut pending_input = Box::pin(read_input());
 
     // Set up SIGWINCH handler for terminal resize
     let mut sigwinch = signal(SignalKind::window_change()).map_err(AttachError::Io)?;
@@ -399,7 +367,8 @@ async fn run_io_bridge(
             }
 
             // Read from user's stdin
-            result = stdin.read(&mut input_buf), if !config.readonly => {
+            (result, input_buf) = &mut pending_input, if !config.readonly => {
+                pending_input = Box::pin(read_input());
                 let n = result.map_err(AttachError::Io)?;
                 if n == 0 {
                     // EOF on stdin - treat as detach
@@ -443,34 +412,33 @@ async fn run_io_bridge(
             result = stream.read(&mut output_buf) => {
                 let n = result.map_err(AttachError::Io)?;
                 if n == 0 {
+                    decoder.eof().map_err(AttachError::Protocol)?;
                     return Err(AttachError::ConnectionLost);
                 }
-
-                // Check if this is a JSON message (protocol message)
-                if output_buf[0] == b'{' {
-                    // Try to parse as a response
-                    if let Ok(response) = serde_json::from_slice::<Response>(&output_buf[..n]) {
-                        match response {
-                            Response::AttachEnded { reason } => {
-                                return Ok(reason);
-                            }
-                            Response::AgentExited { exit_code, .. } => {
-                                return Ok(AttachEndReason::AgentExited { exit_code });
-                            }
-                            _ => {
-                                warn!("Unexpected response during attach: {:?}", response);
-                            }
-                        }
-                        continue;
-                    }
+                if let Some(reason) = output_frames(&mut decoder, &output_buf[..n], &mut stdout).await? {
+                    return Ok(reason);
                 }
-
-                // Regular data - write to stdout
-                stdout.write_all(&output_buf[..n]).await.map_err(AttachError::Io)?;
-                stdout.flush().await.map_err(AttachError::Io)?;
             }
         }
     }
+}
+
+async fn output_frames(
+    decoder: &mut crate::attach_stream::Decoder,
+    mut input: &[u8],
+    stdout: &mut crate::runtime::io::Stdout,
+) -> Result<Option<AttachEndReason>, AttachError> {
+    while !input.is_empty() {
+        match decoder.next(&mut input).map_err(AttachError::Protocol)? {
+            Some(crate::attach_stream::Frame::Data(data)) => {
+                stdout.write_all(&data).await.map_err(AttachError::Io)?;
+                stdout.flush().await.map_err(AttachError::Io)?;
+            }
+            Some(crate::attach_stream::Frame::End(reason)) => return Ok(Some(reason)),
+            None => break,
+        }
+    }
+    Ok(None)
 }
 
 /// Send data to the agent via the server.

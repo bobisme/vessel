@@ -172,6 +172,7 @@ fn check_attached_timeout(ignore_term: bool) {
         &Request::Attach {
             id: id.into(),
             readonly: true,
+            framing: None,
         },
     );
     let mut attach = BufReader::new(attach);

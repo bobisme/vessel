@@ -217,6 +217,9 @@ pub enum Request {
         /// Read-only mode (output only, no input forwarding).
         #[serde(default)]
         readonly: bool,
+        /// Negotiated server-output framing; absent preserves the legacy stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framing: Option<AttachFraming>,
     },
 
     /// Request server shutdown.
@@ -428,15 +431,17 @@ pub enum Response {
 
     /// Attach mode started - connection switches to streaming.
     /// After this response, the protocol changes:
-    /// - Client sends raw bytes (prefixed with length) which go to agent PTY
-    /// - Server sends raw bytes (prefixed with length) from agent PTY output
-    /// - A zero-length message from client signals detach
-    /// - `AgentExited` is sent if agent exits during attach
+    /// Client input remains raw bytes; write-side EOF signals detach.
+    /// Server output is legacy raw bytes unless `framing` explicitly acknowledges
+    /// length-prefixed data and terminal frames.
     AttachStarted {
         /// Agent ID.
         id: String,
         /// Current terminal size.
         size: (u16, u16),
+        /// Explicit acknowledgement of the requested output protocol.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framing: Option<AttachFraming>,
     },
 
     /// Attach mode ended (sent after detach or agent exit).
@@ -463,6 +468,18 @@ pub enum Response {
         /// Environment variables (key=value pairs).
         env: Vec<(String, String)>,
     },
+}
+
+/// Versioned output-only attach framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachFraming {
+    /// After the newline-delimited `AttachStarted` acknowledgement, each
+    /// server-output frame has a one-byte tag and a four-byte big-endian length
+    /// followed by at most 65,536 payload bytes. Tag 1 carries raw PTY/display
+    /// bytes; tag 2 carries JSON `AttachEndReason` and terminates the stream.
+    /// Screen renders may span multiple data frames. Client input remains raw.
+    LengthPrefixedV1,
 }
 
 /// Reason attach mode ended.
