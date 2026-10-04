@@ -1439,16 +1439,16 @@ async fn handle_request(
 
 /// Handle attach mode - streaming I/O between client and agent PTY.
 #[instrument(skip(reader, writer, manager, event_tx))]
-async fn handle_attach(
+async fn handle_attach<W: asupersync::io::AsyncWrite + Unpin>(
     agent_id: String,
     readonly: bool,
     mut reader: OwnedReadHalf,
-    mut writer: OwnedWriteHalf,
+    mut writer: W,
     manager: &Arc<Mutex<AgentManager>>,
     event_tx: &broadcast::Sender<AgentEvent>,
 ) -> Result<(), ServerError> {
     // Check if agent exists, get initial info, and mark as attached
-    let (size, incarnation) = {
+    let (size, incarnation, claimed_attached) = {
         let mut mgr = manager.lock().await;
         if let Some(agent) = mgr.get_mut(&agent_id) {
             if !agent.is_running() {
@@ -1460,8 +1460,9 @@ async fn handle_attach(
                 return Ok(());
             }
             // Mark agent as attached so pty_reader_task skips it
+            let claimed_attached = !agent.attached;
             agent.attached = true;
-            (agent.screen.size(), agent.incarnation)
+            (agent.screen.size(), agent.incarnation, claimed_attached)
         } else {
             let response = Response::error(format!("agent not found: {agent_id}"));
             let mut json =
@@ -1472,60 +1473,82 @@ async fn handle_attach(
         }
     };
 
-    // Send AttachStarted response
-    let response = Response::AttachStarted {
-        id: agent_id.clone(),
-        size,
-    };
-    let mut json =
-        serde_json::to_string(&response).expect("Response serialization should never fail");
-    json.push('\n');
-    writer
-        .write_all(json.as_bytes())
-        .await
-        .map_err(ServerError::Io)?;
+    // Every fallible handshake write must return through owner-bound cleanup.
+    // Keep the original I/O error and do not manufacture an exit notification.
+    let handshake = async {
+        // Send AttachStarted response
+        let response = Response::AttachStarted {
+            id: agent_id.clone(),
+            size,
+        };
+        let mut json =
+            serde_json::to_string(&response).expect("Response serialization should never fail");
+        json.push('\n');
+        writer
+            .write_all(json.as_bytes())
+            .await
+            .map_err(ServerError::Io)?;
 
-    info!("Attach started for agent {agent_id}");
+        info!("Attach started for agent {agent_id}");
 
-    // Send initial screen render so the client starts with correct display state
-    // This is critical for TUI programs that use incremental updates.
-    // However, skip sending if the screen was recently cleared (within 1s) to avoid
-    // showing stale data while the child process redraws after SIGWINCH.
-    {
-        let mgr = manager.lock().await;
-        if let Some(agent) = mgr
-            .get(&agent_id)
-            .filter(|agent| agent.incarnation == incarnation)
+        // Send initial screen render so the client starts with correct display state
+        // This is critical for TUI programs that use incremental updates.
+        // However, skip sending if the screen was recently cleared (within 1s) to avoid
+        // showing stale data while the child process redraws after SIGWINCH.
         {
-            let recently_cleared = agent
-                .screen_cleared_at
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1));
+            let mgr = manager.lock().await;
+            if let Some(agent) = mgr
+                .get(&agent_id)
+                .filter(|agent| agent.incarnation == incarnation)
+            {
+                let recently_cleared = agent
+                    .screen_cleared_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1));
 
-            if recently_cleared {
-                // Screen was just cleared, send a simple clear instead of stale content
-                info!("Screen recently cleared, sending clear screen instead of stale render");
-                drop(mgr);
-                writer
-                    .write_all(b"\x1b[2J\x1b[H") // Clear screen + cursor home
-                    .await
-                    .map_err(ServerError::Io)?;
-                writer.flush().await.map_err(ServerError::Io)?;
-            } else {
-                // Normal case: send full screen render
-                let initial_screen = agent.screen.render_full_screen();
-                info!(
-                    "Sending initial screen render: {} bytes",
-                    initial_screen.len()
-                );
-                drop(mgr); // Release lock before async write
-                writer
-                    .write_all(&initial_screen)
-                    .await
-                    .map_err(ServerError::Io)?;
-                writer.flush().await.map_err(ServerError::Io)?;
-                info!("Initial screen render sent");
+                if recently_cleared {
+                    // Screen was just cleared, send a simple clear instead of stale content
+                    info!("Screen recently cleared, sending clear screen instead of stale render");
+                    drop(mgr);
+                    writer
+                        .write_all(b"\x1b[2J\x1b[H") // Clear screen + cursor home
+                        .await
+                        .map_err(ServerError::Io)?;
+                    writer.flush().await.map_err(ServerError::Io)?;
+                } else {
+                    // Normal case: send full screen render
+                    let initial_screen = agent.screen.render_full_screen();
+                    info!(
+                        "Sending initial screen render: {} bytes",
+                        initial_screen.len()
+                    );
+                    drop(mgr); // Release lock before async write
+                    writer
+                        .write_all(&initial_screen)
+                        .await
+                        .map_err(ServerError::Io)?;
+                    writer.flush().await.map_err(ServerError::Io)?;
+                    info!("Initial screen render sent");
+                }
             }
         }
+
+        Ok::<(), ServerError>(())
+    }
+    .await;
+    if let Err(error) = handshake {
+        if claimed_attached {
+            complete_attach(
+                &agent_id,
+                incarnation,
+                &AttachEndReason::Error {
+                    message: error.to_string(),
+                },
+                manager,
+                event_tx,
+            )
+            .await;
+        }
+        return Err(error);
     }
 
     // Run the I/O bridge
@@ -1716,12 +1739,12 @@ fn terminal_events(manager: &AgentManager, filter: &[String]) -> Vec<AgentEvent>
 /// always get the fd from the agent while holding the manager lock. This ensures
 /// the fd is valid because the Agent (and its `PtyProcess`) cannot be dropped while
 /// we hold the lock.
-async fn run_attach_bridge(
+async fn run_attach_bridge<W: asupersync::io::AsyncWrite + Unpin>(
     agent_id: &str,
     incarnation: u64,
     readonly: bool,
     reader: &mut OwnedReadHalf,
-    writer: &mut OwnedWriteHalf,
+    writer: &mut W,
     manager: &Arc<Mutex<AgentManager>>,
 ) -> Result<AttachEndReason, ServerError> {
     let mut input_buf = [0u8; 4096];
@@ -2016,6 +2039,364 @@ mod tests {
     use super::*;
     use crate::protocol::{PASTE_END, PASTE_START};
 
+    struct HandshakeFailureWriter {
+        writes: usize,
+        fail_write: Option<usize>,
+        fail_flush: bool,
+        release: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    /// Bound fixture completion by real time, polling at a finite 10ms cadence.
+    /// This also keeps test-owner timer servicing independent of a long join.
+    async fn wall_bounded_fixture<F: std::future::Future>(
+        future: F,
+        timeout: Duration,
+    ) -> Option<F::Output> {
+        let deadline = Instant::now() + timeout;
+        let mut future = std::pin::pin!(future);
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            crate::runtime::select! {
+                output = &mut future => { return Some(output); }
+                () = crate::runtime::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
+    impl asupersync::io::AsyncWrite for HandshakeFailureWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self
+                .release
+                .as_ref()
+                .is_some_and(|release| !release.load(std::sync::atomic::Ordering::Acquire))
+            {
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            self.writes += 1;
+            std::task::Poll::Ready(if self.fail_write == Some(self.writes) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected handshake write",
+                ))
+            } else {
+                Ok(bytes.len())
+            })
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(if self.fail_flush {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected handshake flush",
+                ))
+            } else {
+                Ok(())
+            })
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Only signal this exact unreaped child; ECHILD means it is already reaped.
+    struct AttachChildCleanup(nix::unistd::Pid);
+
+    impl Drop for AttachChildCleanup {
+        fn drop(&mut self) {
+            use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+            if matches!(
+                waitpid(self.0, Some(WaitPidFlag::WNOHANG)),
+                Ok(WaitStatus::StillAlive)
+            ) {
+                let _ = nix::sys::signal::kill(self.0, Signal::SIGKILL);
+                let _ = waitpid(self.0, None);
+            }
+        }
+    }
+
+    fn run_handshake_failure(case: usize) {
+        // The interval reader needs the fixture runtime's timer-bearing spawn
+        // handle, never the process-global first block_on handle.
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .build()
+            .expect("handshake fixture runtime");
+        let handle = runtime.handle();
+        let fixture_handle = handle.clone();
+        runtime.block_on(handle.spawn(check_handshake_failure(case, fixture_handle)));
+    }
+
+    async fn check_handshake_failure(case: usize, handle: asupersync::runtime::RuntimeHandle) {
+        let timeout_case = case >= 5;
+        let command = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            if timeout_case {
+                "echo HANDSHAKE_OBSERVED; exec sleep 30"
+            } else {
+                "read line; echo HANDSHAKE_OBSERVED; sleep 0.1; exit 42"
+            }
+            .to_string(),
+        ];
+        let process = pty::spawn(&command, 24, 80).expect("spawn real handshake child");
+        let _child_cleanup = AttachChildCleanup(process.pid);
+        let mut agent = Agent::new(
+            "handshake".into(),
+            command,
+            None,
+            vec![],
+            timeout_case.then_some(crate::protocol::ResourceLimits {
+                timeout: Some(1),
+                max_output: None,
+            }),
+            process,
+            24,
+            80,
+            false,
+            false,
+        );
+        if case == 2 || case == 4 {
+            agent.screen_cleared_at = Some(Instant::now());
+        }
+        if case == 7 {
+            agent.attached = true;
+        }
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        manager.lock().await.add(agent);
+        let socket = std::env::temp_dir().join(format!(
+            "vessel-handshake-{}-{case}.sock",
+            std::process::id()
+        ));
+        let listener = crate::runtime::net::bind_unix_listener(&socket)
+            .await
+            .expect("handshake listener");
+        let mut client = UnixStream::connect(&socket).await.expect("handshake peer");
+        let (server, _) = listener.accept().await.expect("accept handshake peer");
+        let (reader, writer) = server.into_split();
+        let (tx, mut rx) = broadcast::channel(16);
+        let error = if case == 5 || case == 6 {
+            // A real closed peer exercises the production writer, not injection.
+            if case == 6 {
+                client
+                    .write_all(b"queued unread attach input")
+                    .await
+                    .expect("queue peer input before close");
+            }
+            drop(client);
+            handle_attach("handshake".into(), false, reader, writer, &manager, &tx).await
+        } else {
+            let injected = HandshakeFailureWriter {
+                writes: 0,
+                fail_write: if case <= 2 || case == 7 {
+                    Some(if case == 0 || case == 7 { 1 } else { 2 })
+                } else {
+                    None
+                },
+                fail_flush: case == 3 || case == 4,
+                release: None,
+            };
+            handle_attach("handshake".into(), false, reader, injected, &manager, &tx).await
+        }
+        .expect_err("handshake must report its original write failure");
+        assert!(
+            matches!(&error, ServerError::Io(io) if io.kind() == std::io::ErrorKind::BrokenPipe
+                || ((case == 5 || case == 6) && io.kind() == std::io::ErrorKind::ConnectionReset)),
+            "unexpected handshake failure for case {case}: {error:?}"
+        );
+        if case < 5 || case == 7 {
+            assert!(
+                matches!(&error, ServerError::Io(io) if io.to_string() == if case <= 2 || case == 7 {
+                "injected handshake write" } else { "injected handshake flush" })
+            );
+        }
+        assert_eq!(
+            manager
+                .lock()
+                .await
+                .get("handshake")
+                .expect("owned agent remains")
+                .attached,
+            case == 7,
+            "only the attempt that acquired attached may release it"
+        );
+        assert!(
+            crate::runtime::time::timeout(Duration::from_millis(30), rx.recv())
+                .await
+                .is_err(),
+            "handshake failure must not publish a fake exit"
+        );
+        if case == 7 {
+            // The original live owner retains the observation flag. This
+            // failing second handler neither detaches it nor fabricates exit.
+            assert!(
+                manager
+                    .lock()
+                    .await
+                    .get("handshake")
+                    .expect("original attached owner")
+                    .is_running()
+            );
+            drop(listener);
+            assert!(!socket.exists());
+            return;
+        }
+        let background_manager = manager.clone();
+        let background_tx = tx.clone();
+        let (stop_tx, mut stop_rx) = broadcast::channel(1);
+        let background = handle.spawn(async move {
+            crate::runtime::select! {
+                () = pty_reader_task(background_manager, background_tx) => {}
+                stop = stop_rx.recv() => { stop.expect("explicit reader stop"); }
+            }
+        });
+        if !timeout_case {
+            let mgr = manager.lock().await;
+            nix::unistd::write(
+                &mgr.get("handshake")
+                    .expect("write original child")
+                    .pty
+                    .master,
+                b"go\n",
+            )
+            .expect("release real child after failed handshake");
+        }
+        let expected_code = if timeout_case { 143 } else { 42 };
+        {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "background observation and reaping resume"
+                );
+                // Short probes let the fixture runtime service its reader
+                // interval; the independent wall-clock deadline is total.
+                let Ok(event) =
+                    crate::runtime::time::timeout(Duration::from_millis(10), rx.recv()).await
+                else {
+                    continue;
+                };
+                let event = event.expect("background lifecycle event");
+                if let Event::AgentExited { exit_code, .. } = event.event {
+                    assert_eq!(exit_code, Some(expected_code));
+                    break;
+                }
+            }
+            let mgr = manager.lock().await;
+            let agent = mgr
+                .get("handshake")
+                .expect("terminal child remains recorded");
+            assert_eq!(agent.exit_code(), Some(expected_code));
+            assert_eq!(
+                agent.exit_reason,
+                Some(if timeout_case {
+                    crate::protocol::ExitReason::Timeout
+                } else {
+                    crate::protocol::ExitReason::Normal
+                })
+            );
+            assert!(
+                String::from_utf8_lossy(&agent.transcript.all_bytes())
+                    .contains("HANDSHAKE_OBSERVED")
+            );
+            drop(mgr);
+            assert!(
+                crate::runtime::time::timeout(Duration::from_millis(50), rx.recv())
+                    .await
+                    .is_err(),
+                "terminal exit must be published exactly once"
+            );
+        }
+        stop_tx.send(()).expect("stop owned background reader");
+        wall_bounded_fixture(background, Duration::from_secs(2))
+            .await
+            .expect("bounded background reader drain");
+        drop(listener);
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn failed_handshake_writes_resume_real_child_observation() {
+        // AttachStarted, full screen write/flush, clear screen write/flush.
+        for case in 0..5 {
+            run_handshake_failure(case);
+        }
+    }
+
+    #[test]
+    fn closed_handshake_peer_resumes_timeout_reaping() {
+        run_handshake_failure(5);
+        run_handshake_failure(6);
+    }
+
+    #[test]
+    fn failed_second_handshake_retains_original_attach_flag() {
+        run_handshake_failure(7);
+    }
+
+    crate::async_test! {
+        async fn failed_handshake_cannot_detach_replacement_owner() {
+            let manager = Arc::new(Mutex::new(AgentManager::new()));
+            let command = vec!["sleep".to_string(), "30".to_string()];
+            let old_process = pty::spawn(&command, 24, 80).expect("spawn original handshake child");
+            let _old_cleanup = AttachChildCleanup(old_process.pid);
+            manager.lock().await.add(Agent::new("replaced".into(), command.clone(), None,
+                vec![], None, old_process, 24, 80, false, false));
+            let socket = std::env::temp_dir().join(format!("vessel-handshake-replacement-{}.sock", std::process::id()));
+            let listener = crate::runtime::net::bind_unix_listener(&socket).await.expect("replacement handshake listener");
+            let _client = UnixStream::connect(&socket).await.expect("replacement handshake client");
+            let (server, _) = listener.accept().await.expect("replacement handshake connection");
+            let (reader, _writer) = server.into_split();
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let injected = HandshakeFailureWriter { writes: 0, fail_write: Some(1), fail_flush: false, release: Some(release.clone()) };
+            let (tx, mut rx) = broadcast::channel(2);
+            let attach_manager = manager.clone();
+            let attach_tx = tx.clone();
+            let cx = asupersync::Cx::current().expect("replacement test runtime owner");
+            let mut attach = cx.spawn(move |_| async move {
+                handle_attach("replaced".into(), false, reader, injected, &attach_manager, &attach_tx).await
+            }).expect("spawn attach in current test runtime");
+            crate::runtime::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if manager.lock().await.get("replaced").expect("original registered").attached { break; }
+                    crate::runtime::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("original marked before blocked write");
+            let new_process = pty::spawn(&command, 24, 80).expect("spawn replacement handshake child");
+            let _new_cleanup = AttachChildCleanup(new_process.pid);
+            let mut replacement = Agent::new("replaced".into(), command, None, vec![], None,
+                new_process, 24, 80, false, false);
+            replacement.attached = true;
+            let new_incarnation = replacement.incarnation;
+            manager.lock().await.add(replacement);
+            release.store(true, std::sync::atomic::Ordering::Release);
+            let result = crate::runtime::time::timeout(Duration::from_secs(3), attach.join(&cx)).await
+                .expect("failed original handshake finishes").expect("owned attach joins");
+            assert!(matches!(result, Err(ServerError::Io(io)) if io.to_string() == "injected handshake write"));
+            let mgr = manager.lock().await;
+            let current = mgr.get("replaced").expect("replacement retained");
+            assert_eq!(current.incarnation, new_incarnation);
+            assert!(current.attached, "old handshake cannot detach new owner");
+            drop(mgr);
+            assert!(crate::runtime::time::timeout(Duration::from_millis(30), rx.recv()).await.is_err(),
+                "failed original handshake cannot fabricate replacement exit");
+            drop(listener);
+            assert!(!socket.exists());
+        }
+    }
+
     fn lifecycle_fixture(id: &str) -> Agent {
         let (_reader, master) = nix::unistd::pipe().expect("create lifecycle fixture descriptor");
         Agent::new(
@@ -2041,6 +2422,41 @@ mod tests {
         )
     }
 
+    async fn finish_event_fixture(
+        mut stream: asupersync::runtime::TaskHandle<Result<(), ServerError>>,
+        cx: &asupersync::Cx,
+        tx: &broadcast::Sender<AgentEvent>,
+        disconnect_event: AgentEvent,
+    ) {
+        // Idle streams observe peer closure only on a write. Keep triggering
+        // that real error until joined; a single queued frame is not a drain.
+        let completed = {
+            let mut join = std::pin::pin!(stream.join(cx));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                crate::runtime::select! {
+                    result = &mut join => { break Some(result); }
+                    () = crate::runtime::time::sleep(Duration::from_millis(10)) => {
+                        let _ = tx.send(disconnect_event.clone());
+                    }
+                }
+            }
+        };
+        match completed {
+            Some(result) => result
+                .expect("owned event stream joins")
+                .expect("event stream result"),
+            None => {
+                stream.abort();
+                let _ = wall_bounded_fixture(stream.join(cx), Duration::from_secs(2)).await;
+                panic!("event stream did not finish within its owned cleanup deadline");
+            }
+        }
+    }
+
     crate::async_test! {
         async fn lifecycle_stream_replays_and_recovers_lost_exit() {
             use crate::runtime::io::{AsyncBufReadExt, BufReader};
@@ -2063,9 +2479,10 @@ mod tests {
             let later_incarnation = manager.lock().await.get("later").expect("later fixture").incarnation;
             let stream_manager = manager.clone();
             let stream_tx = tx.clone();
-            let stream = crate::runtime::task::spawn(async move {
+            let cx = asupersync::Cx::current().expect("lifecycle stream runtime owner");
+            let stream = cx.spawn(move |_| async move {
                 handle_events(vec!["ready".into(), "later".into()], true, true, writer, &stream_tx, &stream_manager).await
-            });
+            }).expect("spawn lifecycle stream in current runtime");
             let mut reader = BufReader::new(client);
             let mut line = String::new();
             crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
@@ -2148,7 +2565,8 @@ mod tests {
             assert!(matches!(serde_json::from_str::<Response>(&line).expect("next response"), Response::Event(Event::AgentExited { id, exit_code: Some(44) }) if id == "ready"));
             drop(reader);
             tx.send(AgentEvent::new(later_incarnation, Event::AgentOutput { id: "later".into(), data: vec![b'x'] })).expect("event replay fixture");
-            stream.await.expect("event replay fixture").expect("event replay fixture");
+            finish_event_fixture(stream, &cx, &tx, AgentEvent::new(later_incarnation,
+                Event::AgentOutput { id: "later".into(), data: vec![b'x'] })).await;
             drop(listener);
             assert!(!socket.exists());
         }
@@ -2204,9 +2622,10 @@ mod tests {
             let (tx, _) = broadcast::channel(2);
             let stream_tx = tx.clone();
             let stream_manager = manager.clone();
-            let stream = crate::runtime::task::spawn(async move {
+            let cx = asupersync::Cx::current().expect("legacy stream runtime owner");
+            let stream = cx.spawn(move |_| async move {
                 handle_events(vec![], false, false, writer, &stream_tx, &stream_manager).await
-            });
+            }).expect("spawn legacy stream in current runtime");
             let mut reader = BufReader::new(client);
             // No snapshot and no dedup for dashboards/all-ID legacy streams.
             for _ in 0..2 {
@@ -2223,7 +2642,8 @@ mod tests {
             }
             drop(reader);
             tx.send(AgentEvent::new(incarnation, Event::AgentExited { id: "legacy".into(), exit_code: Some(7) })).expect("disconnect legacy stream");
-            stream.await.expect("legacy stream task").expect("legacy stream result");
+            finish_event_fixture(stream, &cx, &tx, AgentEvent::new(incarnation,
+                Event::AgentExited { id: "legacy".into(), exit_code: Some(7) })).await;
             drop(listener);
             assert!(!socket.exists());
         }
