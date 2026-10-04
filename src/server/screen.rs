@@ -197,31 +197,18 @@ impl Screen {
     }
 
     /// Render the full screen as escape sequences suitable for initializing a terminal.
-    /// This outputs: clear screen, draw content with colors, position cursor.
+    /// This outputs: clear screen, draw content with colors, and restore cursor.
     /// Used by attach to initialize the display before streaming live updates.
     #[must_use]
     pub fn render_full_screen(&self) -> Vec<u8> {
-        use std::fmt::Write;
-
-        let mut result = String::new();
-
-        // Clear screen and position cursor home
-        // \e[2J = clear entire screen
-        // \e[H = cursor home (1,1)
-        result.push_str("\x1b[2J\x1b[H");
-
-        // Use contents_formatted() which correctly handles all formatting
-        // including wide characters, colors, etc.
-        result.push_str(&self.contents_formatted());
-
-        // Ensure we end with reset attributes
-        result.push_str("\x1b[0m");
-
-        // Position cursor where it should be
-        let (cursor_row, cursor_col) = self.parser.screen().cursor_position();
-        let _ = write!(result, "\x1b[{};{}H", cursor_row + 1, cursor_col + 1);
-
-        result.into_bytes()
+        // This raw-terminal rendering positions each row explicitly. The
+        // human-readable contents_formatted() below is intended for text
+        // output and uses bare newlines, which do not return to column zero
+        // when the attach bridge has disabled output post-processing.
+        // vt100's raw renderer clears the display, restores drawing attributes,
+        // and positions the cursor. Do not append an SGR reset or cursor move:
+        // both would change parser state needed by the following live bytes.
+        self.parser.screen().contents_formatted()
     }
 
     /// Get the cursor position (row, col), 0-indexed.
@@ -244,9 +231,10 @@ impl Screen {
 
     /// Resize the screen.
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        // vt100::Parser doesn't have a resize method, so we create a new parser
-        // and copy the contents. This is a limitation we may need to work around.
-        self.parser = vt100::Parser::new(rows, cols, 0);
+        // Resize both vt100 screen grids in place. Replacing the parser here
+        // would discard its grids, cursor, modes, and any partially received
+        // escape sequence, which breaks incremental TUI output after a resize.
+        self.parser.screen_mut().set_size(rows, cols);
     }
 
     /// Get a snapshot of the screen as normalized text.
@@ -340,5 +328,100 @@ mod tests {
         // Text should be on one line (no spurious newlines in the middle)
         let lines: Vec<&str> = formatted.lines().collect();
         assert_eq!(lines.len(), 1, "Expected 1 line, got: {:?}", lines);
+    }
+
+    #[test]
+    fn resize_to_same_size_preserves_terminal_state_and_partial_escape() {
+        let mut screen = Screen::new(24, 80);
+        screen.process(b"\x1b[?1049h\x1b[2;4H\x1b[31mRED\x1b[");
+
+        screen.resize(24, 80);
+        screen.process(b"m!");
+
+        assert!(screen.alternate_screen());
+        assert_eq!(screen.size(), (24, 80));
+        assert_eq!(screen.cursor_position(), (1, 7));
+        assert!(screen.snapshot().contains("RED!"));
+        assert!(screen.contents_formatted().contains("\x1b[0;31m"));
+    }
+
+    #[test]
+    fn resize_to_new_size_preserves_terminal_state_and_partial_escape() {
+        let mut screen = Screen::new(24, 80);
+        screen.process(b"\x1b[?1049h\x1b[2;4H\x1b[31mRED\x1b[");
+
+        screen.resize(30, 100);
+        screen.process(b"m!");
+
+        assert!(screen.alternate_screen());
+        assert_eq!(screen.size(), (30, 100));
+        assert_eq!(screen.cursor_position(), (1, 7));
+        assert!(screen.snapshot().contains("RED!"));
+        assert!(screen.contents_formatted().contains("\x1b[0;31m"));
+    }
+
+    #[test]
+    fn shrinking_preserves_both_screen_grids_and_clamps_cursor() {
+        let mut screen = Screen::new(24, 80);
+        screen.process(b"PRIMARY\x1b[?1049h\x1b[2;3HALT\x1b[6;10H");
+
+        screen.resize(3, 8);
+
+        assert!(screen.alternate_screen());
+        assert_eq!(screen.size(), (3, 8));
+        assert_eq!(screen.cursor_position(), (2, 7));
+        assert!(screen.snapshot().contains("ALT"));
+
+        screen.process(b"\x1b[?1049l");
+        assert!(!screen.alternate_screen());
+        assert_eq!(screen.size(), (3, 8));
+        assert!(screen.snapshot().contains("PRIMARY"));
+    }
+
+    #[test]
+    fn full_screen_render_round_trips_raw_terminal_state() {
+        let mut screen = Screen::new(6, 16);
+        screen.process(
+            b"\x1b[1;1Htop\x1b[2;6H\x1b[31m\xe7\x95\x8cR\x1b[0m\x1b[4;3Htail\x1b[6;10H\x1b[32m",
+        );
+
+        let mut replay = vt100::Parser::new(6, 16, 0);
+        replay.process(&screen.render_full_screen());
+
+        assert_eq!(
+            replay.screen().contents(),
+            screen.parser.screen().contents()
+        );
+        assert_eq!(
+            replay.screen().cursor_position(),
+            screen.parser.screen().cursor_position()
+        );
+        assert_eq!(
+            replay.screen().cell(1, 5).unwrap().contents(),
+            screen.parser.screen().cell(1, 5).unwrap().contents()
+        );
+        assert_eq!(
+            replay.screen().cell(1, 5).unwrap().fgcolor(),
+            screen.parser.screen().cell(1, 5).unwrap().fgcolor()
+        );
+
+        screen.process(b"next");
+        replay.process(b"next");
+        assert_eq!(
+            replay.screen().contents(),
+            screen.parser.screen().contents()
+        );
+        assert_eq!(
+            replay.screen().cursor_position(),
+            screen.parser.screen().cursor_position()
+        );
+        assert_eq!(
+            replay.screen().cell(5, 9).unwrap().fgcolor(),
+            vt100::Color::Idx(2)
+        );
+        assert_eq!(
+            replay.screen().cell(5, 9).unwrap().fgcolor(),
+            screen.parser.screen().cell(5, 9).unwrap().fgcolor()
+        );
     }
 }

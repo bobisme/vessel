@@ -3188,26 +3188,46 @@ async fn resize_agents_to_panes(
     let mut line = String::new();
     reader.read_line(&mut line).await?;
 
-    let no_resize_ids: std::collections::HashSet<String> =
-        match serde_json::from_str::<Response>(&line)? {
-            Response::Agents { agents } => agents
+    let (agent_sizes, no_resize_ids) = match serde_json::from_str::<Response>(&line)? {
+        Response::Agents { agents } => (
+            agents
+                .iter()
+                .filter(|agent| agent.state == vessel::AgentState::Running)
+                .map(|agent| (agent.id.clone(), agent.size))
+                .collect::<std::collections::HashMap<_, _>>(),
+            agents
                 .into_iter()
-                .filter(|a| a.no_resize)
-                .map(|a| a.id)
-                .collect(),
-            _ => std::collections::HashSet::new(),
-        };
+                .filter(|agent| agent.no_resize)
+                .map(|agent| agent.id)
+                .collect::<std::collections::HashSet<_>>(),
+        ),
+        _ => (
+            std::collections::HashMap::new(),
+            std::collections::HashSet::new(),
+        ),
+    };
 
     for (agent_id, (rows, cols)) in pane_sizes {
         if no_resize_ids.contains(&agent_id) {
             tracing::debug!("Skipping resize for {} (no_resize)", agent_id);
             continue;
         }
+        if !needs_agent_resize(agent_sizes.get(&agent_id).copied(), (rows, cols)) {
+            tracing::debug!(
+                "Skipping resize for {} (already {}x{})",
+                agent_id,
+                rows,
+                cols
+            );
+            continue;
+        }
         let request = Request::Resize {
             id: agent_id.clone(),
             rows,
             cols,
-            clear_transcript: true, // Clear to avoid displaying old-size output
+            // This is an attach-only view operation. Keep the transcript and
+            // screen model; a PTY size change itself delivers SIGWINCH.
+            clear_transcript: false,
         };
 
         let mut json = serde_json::to_string(&request)?;
@@ -3219,12 +3239,7 @@ async fn resize_agents_to_panes(
 
         match serde_json::from_str::<Response>(&line)? {
             Response::Ok => {
-                tracing::debug!(
-                    "Resized {} to {}x{} (cleared transcript)",
-                    agent_id,
-                    rows,
-                    cols
-                );
+                tracing::debug!("Resized {} to {}x{}", agent_id, rows, cols);
             }
             Response::Error { message } => {
                 tracing::warn!("Failed to resize {}: {}", agent_id, message);
@@ -3234,6 +3249,10 @@ async fn resize_agents_to_panes(
     }
 
     Ok(())
+}
+
+fn needs_agent_resize(current: Option<(u16, u16)>, target: (u16, u16)) -> bool {
+    current.is_some_and(|current| current != target)
 }
 
 /// Handle resize-panes command (called from tmux hook).
@@ -3270,18 +3289,18 @@ async fn run_resize_panes_command(
     reader.read_line(&mut line).await?;
 
     // Collect agent IDs and their PIDs for SIGWINCH (skip no_resize agents)
-    let agents: Vec<(String, u32)> = match serde_json::from_str::<Response>(&line)? {
+    let agents: Vec<(String, u32, (u16, u16))> = match serde_json::from_str::<Response>(&line)? {
         Response::Agents { agents } => agents
             .into_iter()
             .filter(|a| a.state == vessel::AgentState::Running && !a.no_resize)
-            .map(|a| (a.id, a.pid))
+            .map(|a| (a.id, a.pid, a.size))
             .collect(),
         Response::Error { message } => return Err(message.into()),
         _ => return Err("unexpected response to list".into()),
     };
 
     // Mark agents as having panes
-    for (agent_id, _) in &agents {
+    for (agent_id, _, _) in &agents {
         view.mark_pane_exists(agent_id);
     }
 
@@ -3289,9 +3308,23 @@ async fn run_resize_panes_command(
     let pane_sizes = view.get_pane_sizes()?;
 
     // Build a map of agent_id -> pid for SIGWINCH
-    let agent_pids: std::collections::HashMap<String, u32> = agents.iter().cloned().collect();
+    let agent_sizes: std::collections::HashMap<String, (u16, u16)> = agents
+        .iter()
+        .map(|(id, _, size)| (id.clone(), *size))
+        .collect();
+    let agent_pids: std::collections::HashMap<String, u32> = agents
+        .iter()
+        .map(|(id, pid, _)| (id.clone(), *pid))
+        .collect();
+    let mut resized_agents = Vec::new();
 
     for (agent_id, (rows, cols)) in &pane_sizes {
+        let Some(current_size) = agent_sizes.get(agent_id).copied() else {
+            continue;
+        };
+        if !needs_agent_resize(Some(current_size), (*rows, *cols)) {
+            continue;
+        }
         // Don't clear transcript - let the running tail continue and programs
         // will redraw themselves when they receive SIGWINCH from the resize
         let request = Request::Resize {
@@ -3310,6 +3343,7 @@ async fn run_resize_panes_command(
 
         if matches!(serde_json::from_str::<Response>(&line), Ok(Response::Ok)) {
             tracing::debug!("Resized {} to {}x{}", agent_id, rows, cols);
+            resized_agents.push(agent_id.clone());
         }
     }
 
@@ -3318,7 +3352,7 @@ async fn run_resize_panes_command(
 
     // Send explicit SIGWINCH to each agent process to ensure they redraw
     // Some TUI programs (like btop) need this extra signal to reliably redraw
-    for (agent_id, (_, _)) in &pane_sizes {
+    for agent_id in &resized_agents {
         if let Some(&pid) = agent_pids.get(agent_id) {
             match i32::try_from(pid) {
                 Ok(signed_pid) => match vessel::sys::kill(signed_pid, libc::SIGWINCH) {
@@ -3347,6 +3381,13 @@ async fn run_resize_panes_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_sizing_skips_an_already_matching_agent() {
+        assert!(!needs_agent_resize(Some((38, 120)), (38, 120)));
+        assert!(needs_agent_resize(Some((24, 80)), (38, 120)));
+        assert!(!needs_agent_resize(None, (38, 120)));
+    }
 
     #[test]
     fn test_shell_escape_simple() {
