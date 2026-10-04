@@ -88,6 +88,8 @@ fn test_same_id_scopes_are_independent_across_servers_and_reuse() {
 
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const SERVER_EXIT_GRACE: Duration = Duration::from_secs(6);
 
 /// Generate a unique socket path for each test.
 fn unique_socket_path() -> PathBuf {
@@ -99,11 +101,21 @@ fn unique_socket_path() -> PathBuf {
 /// Check server readiness directly so the probe cannot auto-start a second
 /// server through `Client::connect`.
 async fn ping_server(socket_path: &Path, probe_timeout: Duration) -> Result<(), String> {
+    direct_request(socket_path, Request::Ping, Response::Pong, probe_timeout).await
+}
+
+/// Send a bounded request to an exact socket without invoking Client auto-start.
+async fn direct_request(
+    socket_path: &Path,
+    request: Request,
+    expected_response: Response,
+    probe_timeout: Duration,
+) -> Result<(), String> {
     use vessel::runtime::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut request = serde_json::to_vec(&Request::Ping).map_err(|error| error.to_string())?;
+    let mut request = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
     request.push(b'\n');
-    let mut expected = serde_json::to_vec(&Response::Pong).map_err(|error| error.to_string())?;
+    let mut expected = serde_json::to_vec(&expected_response).map_err(|error| error.to_string())?;
     expected.push(b'\n');
 
     let probe = async {
@@ -138,7 +150,32 @@ async fn ping_server(socket_path: &Path, probe_timeout: Duration) -> Result<(), 
 
     vessel::runtime::time::timeout(probe_timeout, probe)
         .await
-        .map_err(|_| format!("Ping/Pong probe exceeded {probe_timeout:?}"))?
+        .map_err(|_| format!("direct socket request exceeded {probe_timeout:?}"))?
+}
+
+async fn shutdown_server(socket_path: &Path) -> Result<(), String> {
+    direct_request(
+        socket_path,
+        Request::Shutdown,
+        Response::Ok,
+        SERVER_SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
+
+fn wait_for_child_exit(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 async fn wait_for_server_ready(
@@ -211,10 +248,7 @@ fn test_ping_probe_times_out_on_stalled_server() {
     })
     .expect_err("stalled server must not be considered ready");
 
-    assert!(
-        error.contains("probe exceeded"),
-        "unexpected error: {error}"
-    );
+    assert!(error.contains("exceeded"), "unexpected error: {error}");
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "stalled readiness probe exceeded its bound: {:?}",
@@ -275,23 +309,129 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        // Try to shut down the server gracefully
-        if self.server_process.is_some() {
-            let _ = std::process::Command::new(env!("CARGO_BIN_EXE_vessel"))
-                .arg(&self.socket_arg())
-                .arg("shutdown")
-                .output();
+        let Some(mut child) = self.server_process.take() else {
+            return;
+        };
+
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                // This fixture's exact child is gone; only now can its stale
+                // socket path be removed safely.
+                std::fs::remove_file(&self.socket_path).ok();
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                if child.wait().is_ok() {
+                    std::fs::remove_file(&self.socket_path).ok();
+                }
+                return;
+            }
         }
 
-        // Kill server if still running
-        if let Some(mut child) = self.server_process.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let socket_path = self.socket_path.clone();
+        let shutdown =
+            vessel::runtime::task::block_on(async move { shutdown_server(&socket_path).await });
+        if shutdown.is_ok() && wait_for_child_exit(&mut child, SERVER_EXIT_GRACE) {
+            // A graceful server shutdown unlinks its own socket.
+            return;
         }
 
-        // Clean up socket
-        std::fs::remove_file(&self.socket_path).ok();
+        // Fall back only to this fixture's owned server process. Do not target
+        // process groups or unlink the socket until that child has been reaped.
+        let _ = child.kill();
+        if child.wait().is_ok() {
+            std::fs::remove_file(&self.socket_path).ok();
+        }
     }
+}
+
+#[test]
+fn dropping_live_fixture_with_stalled_socket_is_bounded_and_reaps_child() {
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    let mut env = TestEnv::new();
+    let listener = UnixListener::bind(&env.socket_path).expect("bind stalled shutdown fixture");
+    let child = std::process::Command::new("sh")
+        .args(["-c", "exec sleep 30"])
+        .spawn()
+        .expect("spawn owned cleanup child");
+    let child_id = child.id();
+    env.server_process = Some(child);
+    let socket_path = env.socket_path.clone();
+
+    let mut expected_request = serde_json::to_vec(&Request::Shutdown).unwrap();
+    expected_request.push(b'\n');
+    let peer_expected_request = expected_request.clone();
+    let (request_tx, request_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        listener
+            .set_nonblocking(true)
+            .expect("make stalled listener nonblocking");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "Drop never connected to fixture socket"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept fixture Shutdown: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound fixture request read");
+        let mut request = vec![0; peer_expected_request.len()];
+        stream
+            .read_exact(&mut request)
+            .expect("read fixed-size Shutdown request");
+        request_tx.send(request).expect("send captured request");
+        // Stay silent for the whole probe. The test releases us after its
+        // deadline (or after the bounded direct probe has already timed out).
+        let _ = release_rx.recv_timeout(Duration::from_secs(4));
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    });
+
+    let started = Instant::now();
+    let (drop_tx, drop_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(env);
+        let _ = drop_tx.send(started.elapsed());
+    });
+    let elapsed = match drop_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(elapsed) => elapsed,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Release a regression using the old CLI-based Drop path so it can
+            // finish cleanup before this test reports its boundedness failure.
+            release_tx
+                .send(())
+                .expect("release stalled peer after bound");
+            drop_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Drop did not finish after releasing stalled peer")
+        }
+        Err(error) => panic!("Drop worker failed: {error}"),
+    };
+    let _ = release_tx.send(());
+    peer.join().expect("join bounded stalled peer");
+
+    assert_eq!(request_rx.recv().unwrap(), expected_request);
+    assert!(elapsed < Duration::from_secs(2), "Drop took {elapsed:?}");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{child_id}")).exists(),
+        "Drop must reap the exact owned child"
+    );
+    assert!(
+        !socket_path.exists(),
+        "socket is removed after owned child exits"
+    );
 }
 
 #[test]

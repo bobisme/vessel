@@ -42,8 +42,8 @@ pub struct Agent {
     /// Virtual screen.
     pub screen: Screen,
     /// Whether a client is currently attached to this agent.
-    /// When attached, the background `pty_reader_task` should skip this agent
-    /// since the attach bridge handles I/O directly.
+    /// When attached, the bridge owns PTY I/O and reaping. The background
+    /// `pty_reader_task` still enforces the timeout and signal grace period.
     pub attached: bool,
     /// Resource limits for this agent.
     pub limits: Option<ResourceLimits>,
@@ -174,6 +174,16 @@ impl Agent {
             AgentState::Exited { code } => Some(code),
             AgentState::Running => None,
         }
+    }
+
+    /// Record a reaped exit with the same reason for either PTY reader.
+    pub const fn record_exit(&mut self, code: i32) {
+        self.state = AgentState::Exited { code };
+        self.exit_reason = Some(if self.sigterm_sent && (code == 143 || code == 137) {
+            ExitReason::Timeout
+        } else {
+            ExitReason::Normal
+        });
     }
 }
 

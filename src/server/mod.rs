@@ -26,8 +26,7 @@ pub use screen::Screen;
 pub use transcript::Transcript;
 
 use crate::protocol::{
-    AgentInfo, AgentState, AttachEndReason, DumpFormat, Event, ExitReason, Request, Response,
-    TranscriptEntry,
+    AgentInfo, AgentState, AttachEndReason, DumpFormat, Event, Request, Response, TranscriptEntry,
 };
 use crate::pty;
 use crate::runtime::io::{AsyncReadExt, AsyncWriteExt};
@@ -1725,7 +1724,7 @@ async fn run_attach_bridge(
                 if let Some(agent) = mgr.get_mut(agent_id) {
                     // Check for exit
                     if let Ok(Some(code)) = agent.pty.try_wait() {
-                        agent.state = InternalAgentState::Exited { code };
+                        agent.record_exit(code);
                         return Ok(AttachEndReason::AgentExited { exit_code: Some(code) });
                     }
 
@@ -1751,7 +1750,7 @@ async fn run_attach_bridge(
                         Err(nix::Error::EIO) => {
                             // PTY closed - agent probably exited
                             if let Ok(Some(code)) = agent.pty.try_wait() {
-                                agent.state = InternalAgentState::Exited { code };
+                                agent.record_exit(code);
                                 return Ok(AttachEndReason::AgentExited { exit_code: Some(code) });
                             }
                         }
@@ -1784,9 +1783,7 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
 
         for id in ids {
             if let Some(agent) = mgr.get_mut(&id) {
-                // Skip agents that aren't running or are currently attached
-                // (attached agents have their I/O handled by run_attach_bridge)
-                if !agent.is_running() || agent.attached {
+                if !agent.is_running() {
                     continue;
                 }
 
@@ -1803,6 +1800,13 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
                         info!(%id, "Agent timeout grace period expired - sending SIGKILL");
                         let _ = agent.pty.signal(Signal::SIGKILL);
                     }
+                }
+
+                // Enforce deadlines even while attached. Only the attach
+                // bridge may read or reap an attached PTY, so defer those
+                // operations until after applying the timeout signals.
+                if agent.attached {
+                    continue;
                 }
 
                 // Try to read from the PTY master
@@ -1826,17 +1830,7 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
                     Err(nix::Error::EIO) => {
                         // PTY closed - child probably exited
                         if let Ok(Some(code)) = agent.pty.try_wait() {
-                            agent.state = InternalAgentState::Exited { code };
-                            // Determine exit reason based on exit code:
-                            // - 128 + signal_num indicates killed by signal
-                            // - SIGTERM (15) -> 143, SIGKILL (9) -> 137
-                            agent.exit_reason =
-                                Some(if agent.sigterm_sent && (code == 143 || code == 137) {
-                                    // Process was killed by our timeout signals
-                                    ExitReason::Timeout
-                                } else {
-                                    ExitReason::Normal
-                                });
+                            agent.record_exit(code);
                             info!(%id, %code, exit_reason = ?agent.exit_reason, "Agent exited");
 
                             // Publish exit event
@@ -1855,17 +1849,7 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
                 if agent.is_running()
                     && let Ok(Some(code)) = agent.pty.try_wait()
                 {
-                    agent.state = InternalAgentState::Exited { code };
-                    // Determine exit reason based on exit code:
-                    // - 128 + signal_num indicates killed by signal
-                    // - SIGTERM (15) -> 143, SIGKILL (9) -> 137
-                    agent.exit_reason =
-                        Some(if agent.sigterm_sent && (code == 143 || code == 137) {
-                            // Process was killed by our timeout signals
-                            ExitReason::Timeout
-                        } else {
-                            ExitReason::Normal
-                        });
+                    agent.record_exit(code);
                     info!(%id, %code, exit_reason = ?agent.exit_reason, "Agent exited");
 
                     // Publish exit event
