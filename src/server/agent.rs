@@ -6,7 +6,12 @@ use crate::protocol::{ExitReason, RecordedCommand, ResourceLimits};
 use crate::pty::PtyProcess;
 use crate::runtime::sync::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+// Streams do not survive a server process restart. Within the process, never
+// reuse or wrap an incarnation, even when an agent name or PID is reused.
+static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
 /// Internal agent state (different from `protocol::AgentState` for internal tracking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +26,8 @@ pub enum AgentState {
 // orthogonal states correctly.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Agent {
+    /// Immutable identity for internal lifecycle delivery; not a wire field.
+    pub(super) incarnation: u64,
     /// Unique agent ID (e.g., "rusty-nail").
     pub id: String,
     /// The command that was spawned.
@@ -74,6 +81,10 @@ pub struct Agent {
 
 impl Agent {
     /// Create a new agent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process exhausts its u64 incarnation space.
     // Constructor mirrors the agent's distinct configuration inputs; grouping
     // them into a params struct would only add indirection here.
     #[allow(clippy::too_many_arguments)]
@@ -96,6 +107,11 @@ impl Agent {
             .map_or(1024 * 1024, |m| m as usize);
 
         Self {
+            incarnation: NEXT_INCARNATION
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                    next.checked_add(1)
+                })
+                .expect("agent incarnation space exhausted"),
             id,
             command,
             cwd,

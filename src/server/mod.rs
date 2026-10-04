@@ -63,13 +63,27 @@ pub enum ServerError {
     AlreadyRunning,
 }
 
+/// Internal delivery identity; the public event JSON remains unchanged.
+#[derive(Debug, Clone)]
+struct AgentEvent {
+    /// Captured from the owning agent, never inferred later from its name.
+    incarnation: u64,
+    event: Event,
+}
+
+impl AgentEvent {
+    const fn new(incarnation: u64, event: Event) -> Self {
+        Self { incarnation, event }
+    }
+}
+
 /// The vessel server.
 pub struct Server {
     socket_path: PathBuf,
     manager: Arc<Mutex<AgentManager>>,
     shutdown_tx: broadcast::Sender<()>,
     /// Broadcast channel for events (spawned, output, exited).
-    event_tx: broadcast::Sender<Event>,
+    event_tx: broadcast::Sender<AgentEvent>,
 }
 
 impl Server {
@@ -696,7 +710,7 @@ async fn handle_connection(
     stream: UnixStream,
     manager: Arc<Mutex<AgentManager>>,
     shutdown_tx: broadcast::Sender<()>,
-    event_tx: broadcast::Sender<Event>,
+    event_tx: broadcast::Sender<AgentEvent>,
 ) -> Result<(), ServerError> {
     let (reader, writer) = stream.into_split();
     let mut reader = FrameReader::new(reader);
@@ -842,7 +856,7 @@ fn agent_scope_unit() -> std::io::Result<String> {
 async fn handle_request(
     request: Request,
     manager: &Arc<Mutex<AgentManager>>,
-    event_tx: &broadcast::Sender<Event>,
+    event_tx: &broadcast::Sender<AgentEvent>,
 ) -> Response {
     match request {
         Request::Ping => Response::Pong,
@@ -1029,16 +1043,20 @@ async fn handle_request(
                         no_resize,
                         record,
                     );
+                    let incarnation = agent.incarnation;
                     mgr.add(agent);
                     info!(%id, %pid, ?labels, ?limits, "Spawned agent");
 
                     // Publish spawn event
-                    let _ = event_tx.send(Event::AgentSpawned {
-                        id: id.clone(),
-                        pid,
-                        command: cmd,
-                        labels,
-                    });
+                    let _ = event_tx.send(AgentEvent::new(
+                        incarnation,
+                        Event::AgentSpawned {
+                            id: id.clone(),
+                            pid,
+                            command: cmd,
+                            labels,
+                        },
+                    ));
 
                     Response::Spawned { id, pid }
                 }
@@ -1427,10 +1445,10 @@ async fn handle_attach(
     mut reader: OwnedReadHalf,
     mut writer: OwnedWriteHalf,
     manager: &Arc<Mutex<AgentManager>>,
-    event_tx: &broadcast::Sender<Event>,
+    event_tx: &broadcast::Sender<AgentEvent>,
 ) -> Result<(), ServerError> {
     // Check if agent exists, get initial info, and mark as attached
-    let size = {
+    let (size, incarnation) = {
         let mut mgr = manager.lock().await;
         if let Some(agent) = mgr.get_mut(&agent_id) {
             if !agent.is_running() {
@@ -1443,7 +1461,7 @@ async fn handle_attach(
             }
             // Mark agent as attached so pty_reader_task skips it
             agent.attached = true;
-            agent.screen.size()
+            (agent.screen.size(), agent.incarnation)
         } else {
             let response = Response::error(format!("agent not found: {agent_id}"));
             let mut json =
@@ -1475,7 +1493,10 @@ async fn handle_attach(
     // showing stale data while the child process redraws after SIGWINCH.
     {
         let mgr = manager.lock().await;
-        if let Some(agent) = mgr.get(&agent_id) {
+        if let Some(agent) = mgr
+            .get(&agent_id)
+            .filter(|agent| agent.incarnation == incarnation)
+        {
             let recently_cleared = agent
                 .screen_cleared_at
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1));
@@ -1508,32 +1529,23 @@ async fn handle_attach(
     }
 
     // Run the I/O bridge
-    let result = run_attach_bridge(&agent_id, readonly, &mut reader, &mut writer, manager).await;
+    let result = run_attach_bridge(
+        &agent_id,
+        incarnation,
+        readonly,
+        &mut reader,
+        &mut writer,
+        manager,
+    )
+    .await;
 
-    // Clear attached flag and determine end reason
-    let end_reason = {
-        let mut mgr = manager.lock().await;
-        if let Some(agent) = mgr.get_mut(&agent_id) {
-            agent.attached = false;
-        }
-
-        match &result {
-            Ok(reason) => reason.clone(),
-            Err(e) => AttachEndReason::Error {
-                message: e.to_string(),
-            },
-        }
+    let end_reason = match &result {
+        Ok(reason) => reason.clone(),
+        Err(e) => AttachEndReason::Error {
+            message: e.to_string(),
+        },
     };
-    // Lock released here before event broadcast
-
-    // Publish exit event outside the lock to avoid holding it during broadcast
-    // (pty_reader_task skips attached agents, so we must publish here)
-    if let AttachEndReason::AgentExited { exit_code } = &end_reason {
-        let _ = event_tx.send(Event::AgentExited {
-            id: agent_id.clone(),
-            exit_code: *exit_code,
-        });
-    }
+    complete_attach(&agent_id, incarnation, &end_reason, manager, event_tx).await;
 
     let response = Response::AttachEnded { reason: end_reason };
     let mut json =
@@ -1546,6 +1558,38 @@ async fn handle_attach(
     result.map(|_| ())
 }
 
+/// A name can be reused between observing an exit and completing attach.
+/// Cleanup and delivery must remain bound to the original incarnation.
+async fn complete_attach(
+    agent_id: &str,
+    incarnation: u64,
+    end_reason: &AttachEndReason,
+    manager: &Arc<Mutex<AgentManager>>,
+    event_tx: &broadcast::Sender<AgentEvent>,
+) {
+    {
+        let mut mgr = manager.lock().await;
+        if let Some(agent) = mgr
+            .get_mut(agent_id)
+            .filter(|agent| agent.incarnation == incarnation)
+        {
+            agent.attached = false;
+        }
+    }
+
+    // Publish exit event outside the lock to avoid holding it during broadcast
+    // (pty_reader_task skips attached agents, so we must publish here)
+    if let AttachEndReason::AgentExited { exit_code } = end_reason {
+        let _ = event_tx.send(AgentEvent::new(
+            incarnation,
+            Event::AgentExited {
+                id: agent_id.to_string(),
+                exit_code: *exit_code,
+            },
+        ));
+    }
+}
+
 /// Handle event streaming - subscribe to agent lifecycle events.
 #[instrument(skip(writer, event_tx, manager))]
 async fn handle_events(
@@ -1553,7 +1597,7 @@ async fn handle_events(
     include_output: bool,
     replay_exits: bool,
     mut writer: OwnedWriteHalf,
-    event_tx: &broadcast::Sender<Event>,
+    event_tx: &broadcast::Sender<AgentEvent>,
     manager: &Arc<Mutex<AgentManager>>,
 ) -> Result<(), ServerError> {
     // Subscribe and inspect terminal state under the same lock used by state
@@ -1569,7 +1613,8 @@ async fn handle_events(
         };
         (rx, std::collections::VecDeque::from(exits))
     };
-    let mut delivered = std::collections::HashSet::new();
+    // One high-water mark per filtered name, not a set of historical exits.
+    let mut delivered = std::collections::HashMap::new();
 
     info!(?filter, %include_output, "Events subscription started");
 
@@ -1580,7 +1625,7 @@ async fn handle_events(
             event_rx.recv().await
         };
         match next {
-            Ok(event) => {
+            Ok(AgentEvent { incarnation, event }) => {
                 // Filter by agent ID if specified
                 let agent_id = match &event {
                     Event::AgentSpawned { id, .. }
@@ -1597,14 +1642,12 @@ async fn handle_events(
                 if !include_output && matches!(event, Event::AgentOutput { .. }) {
                     continue;
                 }
-                if replay_exits && let Event::AgentSpawned { id, .. } = &event {
-                    delivered.remove(id);
-                }
-                if replay_exits
-                    && let Event::AgentExited { id, .. } = &event
-                    && !delivered.insert(id.clone())
-                {
-                    continue;
+                if replay_exits && let Event::AgentExited { id, .. } = &event {
+                    let credited = delivered.entry(id.clone()).or_insert(0);
+                    if incarnation <= *credited {
+                        continue;
+                    }
+                    *credited = incarnation;
                 }
 
                 // Send event to client
@@ -1649,14 +1692,19 @@ async fn handle_events(
 
 /// Only finite ID filters can request replay: this bounds per-stream dedup state
 /// and avoids replaying historical lifecycle events to dashboards.
-fn terminal_events(manager: &AgentManager, filter: &[String]) -> Vec<Event> {
+fn terminal_events(manager: &AgentManager, filter: &[String]) -> Vec<AgentEvent> {
     filter
         .iter()
         .filter_map(|id| {
             let agent = manager.get(id)?;
-            agent.exit_code().map(|code| Event::AgentExited {
-                id: id.clone(),
-                exit_code: Some(code),
+            agent.exit_code().map(|code| {
+                AgentEvent::new(
+                    agent.incarnation,
+                    Event::AgentExited {
+                        id: id.clone(),
+                        exit_code: Some(code),
+                    },
+                )
             })
         })
         .collect()
@@ -1670,6 +1718,7 @@ fn terminal_events(manager: &AgentManager, filter: &[String]) -> Vec<Event> {
 /// we hold the lock.
 async fn run_attach_bridge(
     agent_id: &str,
+    incarnation: u64,
     readonly: bool,
     reader: &mut OwnedReadHalf,
     writer: &mut OwnedWriteHalf,
@@ -1696,7 +1745,7 @@ async fn run_attach_bridge(
                         if !readonly {
                             // Get fd while holding lock to ensure it's valid
                             let mgr = manager.lock().await;
-                            if let Some(agent) = mgr.get(agent_id) {
+                            if let Some(agent) = mgr.get(agent_id).filter(|agent| agent.incarnation == incarnation) {
                                 if let Err(e) = nix::unistd::write(&agent.pty.master, &input_buf[..n]) {
                                     warn!("Failed to write to PTY: {e}");
                                     return Ok(AttachEndReason::Error {
@@ -1721,7 +1770,7 @@ async fn run_attach_bridge(
             () = poll_interval.tick() => {
                 // Hold lock while accessing agent and its fd
                 let mut mgr = manager.lock().await;
-                if let Some(agent) = mgr.get_mut(agent_id) {
+                if let Some(agent) = mgr.get_mut(agent_id).filter(|agent| agent.incarnation == incarnation) {
                     // Check for exit
                     if let Ok(Some(code)) = agent.pty.try_wait() {
                         agent.record_exit(code);
@@ -1770,7 +1819,10 @@ async fn run_attach_bridge(
 }
 
 /// Background task that reads from PTY masters and updates transcripts/screens.
-async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast::Sender<Event>) {
+async fn pty_reader_task(
+    manager: Arc<Mutex<AgentManager>>,
+    event_tx: broadcast::Sender<AgentEvent>,
+) {
     use crate::runtime::time::{Duration, interval};
 
     let mut poll_interval = interval(Duration::from_millis(10));
@@ -1820,10 +1872,13 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
                         agent.screen.process(data);
 
                         // Publish output event
-                        let _ = event_tx.send(Event::AgentOutput {
-                            id: id.clone(),
-                            data: data.to_vec(),
-                        });
+                        let _ = event_tx.send(AgentEvent::new(
+                            agent.incarnation,
+                            Event::AgentOutput {
+                                id: id.clone(),
+                                data: data.to_vec(),
+                            },
+                        ));
                     }
                     // No data available (empty read or EAGAIN/EWOULDBLOCK)
                     Ok(_) | Err(nix::Error::EAGAIN) => {}
@@ -1834,10 +1889,13 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
                             info!(%id, %code, exit_reason = ?agent.exit_reason, "Agent exited");
 
                             // Publish exit event
-                            let _ = event_tx.send(Event::AgentExited {
-                                id: id.clone(),
-                                exit_code: Some(code),
-                            });
+                            let _ = event_tx.send(AgentEvent::new(
+                                agent.incarnation,
+                                Event::AgentExited {
+                                    id: id.clone(),
+                                    exit_code: Some(code),
+                                },
+                            ));
                         }
                     }
                     Err(e) => {
@@ -1853,10 +1911,13 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
                     info!(%id, %code, exit_reason = ?agent.exit_reason, "Agent exited");
 
                     // Publish exit event
-                    let _ = event_tx.send(Event::AgentExited {
-                        id: id.clone(),
-                        exit_code: Some(code),
-                    });
+                    let _ = event_tx.send(AgentEvent::new(
+                        agent.incarnation,
+                        Event::AgentExited {
+                            id: id.clone(),
+                            exit_code: Some(code),
+                        },
+                    ));
                 }
             }
         }
@@ -1955,6 +2016,31 @@ mod tests {
     use super::*;
     use crate::protocol::{PASTE_END, PASTE_START};
 
+    fn lifecycle_fixture(id: &str) -> Agent {
+        let (_reader, master) = nix::unistd::pipe().expect("create lifecycle fixture descriptor");
+        Agent::new(
+            id.into(),
+            vec![],
+            None,
+            vec![],
+            None,
+            pty::PtyProcess {
+                master,
+                pid: nix::unistd::Pid::from_raw(1),
+                size: nix::pty::Winsize {
+                    ws_row: 24,
+                    ws_col: 80,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            },
+            24,
+            80,
+            false,
+            false,
+        )
+    }
+
     crate::async_test! {
         async fn lifecycle_stream_replays_and_recovers_lost_exit() {
             use crate::runtime::io::{AsyncBufReadExt, BufReader};
@@ -1967,14 +2053,14 @@ mod tests {
             {
                 let mut mgr = manager.lock().await;
                 for id in ["ready", "later"] {
-                    let command = vec!["true".to_string()];
-                    let process = pty::spawn(&command, 24, 80).expect("event replay fixture");
-                    let mut agent = Agent::new(id.into(), command, None, vec![], None, process, 24, 80, false, false);
+                    let mut agent = lifecycle_fixture(id);
                     if id == "ready" { agent.state = InternalAgentState::Exited { code: 42 }; }
                     mgr.add(agent);
                 }
             }
             let (tx, _) = broadcast::channel(2);
+            let ready_incarnation = manager.lock().await.get("ready").expect("ready fixture").incarnation;
+            let later_incarnation = manager.lock().await.get("later").expect("later fixture").incarnation;
             let stream_manager = manager.clone();
             let stream_tx = tx.clone();
             let stream = crate::runtime::task::spawn(async move {
@@ -1988,15 +2074,15 @@ mod tests {
             // A frame larger than the socket buffer blocks the writer. Reading
             // its first byte proves the stream consumed it before we overflow
             // the receiver, so the lost exit is deterministic.
-            tx.send(Event::AgentOutput { id: "later".into(), data: vec![b'x'; 2 * 1024 * 1024] }).expect("event replay fixture");
+            tx.send(AgentEvent::new(later_incarnation, Event::AgentOutput { id: "later".into(), data: vec![b'x'; 2 * 1024 * 1024] })).expect("event replay fixture");
             let mut first = [0_u8; 1];
             crate::runtime::time::timeout(Duration::from_secs(5), reader.read_exact(&mut first)).await.expect("event replay fixture").expect("event replay fixture");
             {
                 let mut mgr = manager.lock().await;
                 mgr.get_mut("later").expect("event replay fixture").state = InternalAgentState::Exited { code: 17 };
-                tx.send(Event::AgentExited { id: "later".into(), exit_code: Some(17) }).expect("event replay fixture");
+                tx.send(AgentEvent::new(later_incarnation, Event::AgentExited { id: "later".into(), exit_code: Some(17) })).expect("event replay fixture");
                 for _ in 0..8 {
-                    tx.send(Event::AgentOutput { id: "unrelated".into(), data: vec![] }).expect("event replay fixture");
+                    tx.send(AgentEvent::new(later_incarnation, Event::AgentOutput { id: "unrelated".into(), data: vec![] })).expect("event replay fixture");
                 }
             }
             line.clear();
@@ -2005,17 +2091,139 @@ mod tests {
             crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
             // ready must not be replayed twice when recovering from lag.
             assert!(matches!(serde_json::from_str::<Response>(&line).expect("event replay fixture"), Response::Event(Event::AgentExited { id, exit_code: Some(17) }) if id == "later"));
-            tx.send(Event::AgentSpawned { id: "later".into(), pid: 123, command: vec!["true".into()], labels: vec![] }).expect("event replay fixture");
+            // Reuse an already-credited name while the writer is blocked. Both
+            // the new Spawned and Exited are lost, leaving only state resync.
+            tx.send(AgentEvent::new(later_incarnation, Event::AgentOutput { id: "later".into(), data: vec![b'x'; 2 * 1024 * 1024] })).expect("block stream for reuse");
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_exact(&mut first)).await.expect("reuse frame deadline").expect("reuse frame first byte");
+            let reused_incarnation = {
+                let mut mgr = manager.lock().await;
+                let mut agent = lifecycle_fixture("ready");
+                agent.state = InternalAgentState::Exited { code: 43 };
+                let incarnation = agent.incarnation;
+                mgr.add(agent);
+                tx.send(AgentEvent::new(incarnation, Event::AgentSpawned { id: "ready".into(), pid: 123, command: vec!["true".into()], labels: vec![] })).expect("reused spawn");
+                tx.send(AgentEvent::new(incarnation, Event::AgentExited { id: "ready".into(), exit_code: Some(43) })).expect("reused exit");
+                for _ in 0..8 {
+                    tx.send(AgentEvent::new(incarnation, Event::AgentOutput { id: "unrelated".into(), data: vec![] })).expect("force reuse lag");
+                }
+                incarnation
+            };
             line.clear();
             crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
-            assert!(matches!(serde_json::from_str::<Response>(&line).expect("event replay fixture"), Response::Event(Event::AgentSpawned { .. })));
-            tx.send(Event::AgentExited { id: "later".into(), exit_code: Some(17) }).expect("event replay fixture");
             line.clear();
             crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
-            assert!(matches!(serde_json::from_str::<Response>(&line).expect("event replay fixture"), Response::Event(Event::AgentExited { id, exit_code: Some(17) }) if id == "later"));
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("reuse snapshot"), Response::Event(Event::AgentExited { id, exit_code: Some(43) }) if id == "ready"));
+
+            // A late old attach callback and duplicate new exit must both be
+            // suppressed; marker output proves the receiver processed each.
+            for incarnation in [ready_incarnation, reused_incarnation] {
+                tx.send(AgentEvent::new(incarnation, Event::AgentExited { id: "ready".into(), exit_code: Some(42) })).expect("stale or duplicate exit");
+                tx.send(AgentEvent::new(later_incarnation, Event::AgentOutput { id: "later".into(), data: b"marker".to_vec() })).expect("dedup marker");
+                line.clear();
+                crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("dedup deadline").expect("dedup marker line");
+                assert!(matches!(serde_json::from_str::<Response>(&line).expect("dedup response"), Response::Event(Event::AgentOutput { data, .. }) if data == b"marker"));
+            }
+            // Even a delayed old Spawned must not reset the credited identity.
+            tx.send(AgentEvent::new(ready_incarnation, Event::AgentSpawned { id: "ready".into(), pid: 123, command: vec![], labels: vec![] })).expect("old spawn");
+            line.clear();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("old spawn deadline").expect("old spawn line");
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("old spawn response"), Response::Event(Event::AgentSpawned { .. })));
+            tx.send(AgentEvent::new(ready_incarnation, Event::AgentExited { id: "ready".into(), exit_code: Some(42) })).expect("old exit after old spawn");
+            tx.send(AgentEvent::new(later_incarnation, Event::AgentOutput { id: "later".into(), data: b"marker".to_vec() })).expect("old spawn marker");
+            line.clear();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("old spawn marker deadline").expect("old spawn dedup marker line");
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("old spawn dedup response"), Response::Event(Event::AgentOutput { .. })));
+
+            let next_incarnation = {
+                let mut mgr = manager.lock().await;
+                let mut agent = lifecycle_fixture("ready");
+                agent.state = InternalAgentState::Exited { code: 44 };
+                let incarnation = agent.incarnation;
+                mgr.add(agent);
+                incarnation
+            };
+            tx.send(AgentEvent::new(next_incarnation, Event::AgentExited { id: "ready".into(), exit_code: Some(44) })).expect("next live exit");
+            line.clear();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("next exit deadline").expect("next live exit line");
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("next response"), Response::Event(Event::AgentExited { id, exit_code: Some(44) }) if id == "ready"));
             drop(reader);
-            tx.send(Event::AgentOutput { id: "later".into(), data: vec![b'x'] }).expect("event replay fixture");
+            tx.send(AgentEvent::new(later_incarnation, Event::AgentOutput { id: "later".into(), data: vec![b'x'] })).expect("event replay fixture");
             stream.await.expect("event replay fixture").expect("event replay fixture");
+            drop(listener);
+            assert!(!socket.exists());
+        }
+    }
+
+    crate::async_test! {
+        async fn stale_attach_completion_keeps_original_incarnation() {
+            let manager = Arc::new(Mutex::new(AgentManager::new()));
+            let old = lifecycle_fixture("reused");
+            let old_incarnation = old.incarnation;
+            let mut replacement = lifecycle_fixture("reused");
+            let replacement_incarnation = replacement.incarnation;
+            replacement.attached = true;
+            manager.lock().await.add(old);
+            manager.lock().await.add(replacement);
+            let (tx, mut rx) = broadcast::channel(2);
+            complete_attach("reused", old_incarnation, &AttachEndReason::AgentExited { exit_code: Some(9) }, &manager, &tx).await;
+            let notification = rx.recv().await.expect("old attach exit notification");
+            assert_eq!(notification.incarnation, old_incarnation);
+            assert!(matches!(notification.event, Event::AgentExited { exit_code: Some(9), .. }));
+            let mgr = manager.lock().await;
+            let current = mgr.get("reused").expect("replacement remains registered");
+            assert_eq!(current.incarnation, replacement_incarnation);
+            assert!(current.attached, "old completion cannot detach replacement");
+            drop(mgr);
+
+            let socket = std::env::temp_dir().join(format!("vessel-stale-attach-{}.sock", std::process::id()));
+            let listener = crate::runtime::net::bind_unix_listener(&socket).await.expect("stale attach listener");
+            let _client = UnixStream::connect(&socket).await.expect("stale attach client");
+            let (server, _) = listener.accept().await.expect("stale attach connection");
+            let (mut reader, mut writer) = server.into_split();
+            let reason = crate::runtime::time::timeout(Duration::from_secs(5), run_attach_bridge("reused", old_incarnation, false, &mut reader, &mut writer, &manager)).await.expect("stale bridge deadline").expect("stale bridge result");
+            assert!(matches!(reason, AttachEndReason::Error { .. }));
+            assert!(manager.lock().await.get("reused").expect("replacement survives bridge").attached);
+            drop(listener);
+            assert!(!socket.exists());
+        }
+    }
+
+    crate::async_test! {
+        async fn legacy_events_keep_wire_shape_and_delivery() {
+            use crate::runtime::io::{AsyncBufReadExt, BufReader};
+            let socket = std::env::temp_dir().join(format!("vessel-legacy-events-{}.sock", std::process::id()));
+            let listener = crate::runtime::net::bind_unix_listener(&socket).await.expect("legacy event listener");
+            let client = UnixStream::connect(&socket).await.expect("legacy event client");
+            let (server, _) = listener.accept().await.expect("legacy event connection");
+            let (_, writer) = server.into_split();
+            let manager = Arc::new(Mutex::new(AgentManager::new()));
+            let mut agent = lifecycle_fixture("legacy");
+            let incarnation = agent.incarnation;
+            agent.state = InternalAgentState::Exited { code: 7 };
+            manager.lock().await.add(agent);
+            let (tx, _) = broadcast::channel(2);
+            let stream_tx = tx.clone();
+            let stream_manager = manager.clone();
+            let stream = crate::runtime::task::spawn(async move {
+                handle_events(vec![], false, false, writer, &stream_tx, &stream_manager).await
+            });
+            let mut reader = BufReader::new(client);
+            // No snapshot and no dedup for dashboards/all-ID legacy streams.
+            for _ in 0..2 {
+                crate::runtime::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if tx.send(AgentEvent::new(incarnation, Event::AgentExited { id: "legacy".into(), exit_code: Some(7) })).is_ok() { break; }
+                        crate::runtime::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }).await.expect("legacy subscription deadline");
+                let mut line = String::new();
+                crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("legacy event deadline").expect("legacy event line");
+                let expected = serde_json::to_string(&Response::Event(Event::AgentExited { id: "legacy".into(), exit_code: Some(7) })).expect("legacy wire encoding");
+                assert_eq!(line.trim_end(), expected);
+            }
+            drop(reader);
+            tx.send(AgentEvent::new(incarnation, Event::AgentExited { id: "legacy".into(), exit_code: Some(7) })).expect("disconnect legacy stream");
+            stream.await.expect("legacy stream task").expect("legacy stream result");
             drop(listener);
             assert!(!socket.exists());
         }
