@@ -12,6 +12,80 @@ use vessel::{Request, Response};
 
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+#[test]
+fn test_same_id_scopes_are_independent_across_servers_and_reuse() {
+    let user_manager_available = vessel::has_systemd_run()
+        && std::process::Command::new("systemctl")
+            .args(["--user", "show", "--property=Version"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    if !user_manager_available {
+        eprintln!("SKIP native scope isolation: systemd-run or user manager unavailable");
+        return;
+    }
+    // Full CLI suite is run with the real user bus. Do not replace systemd-run
+    // or disable wrapping: execution inside a .scope is the child assertion.
+    let mut first = TestEnv::new();
+    let mut second = TestEnv::new();
+    first.start_server();
+    second.start_server();
+    let script =
+        "grep -q vessel-agent- /proc/self/cgroup || exit 91; echo scope-ready; sleep 1; exit 42";
+    for env in [&first, &second] {
+        env.vessel()
+            .args([
+                "spawn",
+                "--name",
+                "shared-incarnation",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .assert()
+            .success();
+    }
+    for env in [&first, &second] {
+        env.vessel()
+            .args([
+                "wait",
+                "shared-incarnation",
+                "--contains",
+                "scope-ready",
+                "--timeout",
+                "5",
+            ])
+            .assert()
+            .success();
+        env.vessel()
+            .args(["wait", "--exited", "shared-incarnation", "--timeout", "5"])
+            .assert()
+            .code(42);
+    }
+    for env in [&first, &second] {
+        env.vessel()
+            .args([
+                "spawn",
+                "--name",
+                "shared-incarnation",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .assert()
+            .success();
+    }
+    for env in [&first, &second] {
+        env.vessel()
+            .args(["wait", "--exited", "shared-incarnation", "--timeout", "5"])
+            .assert()
+            .code(42);
+    }
+}
+
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 

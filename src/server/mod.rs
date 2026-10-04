@@ -827,6 +827,17 @@ async fn handle_connection(
     Ok(())
 }
 
+fn agent_scope_unit() -> std::io::Result<String> {
+    use std::io::Read;
+
+    // 256 random bits keep the global unit namespace collision-resistant even
+    // across restarts. Hex uses only safe ASCII and fixes the unit length at
+    // 77 bytes (83 with .scope), comfortably below systemd's 255-byte limit.
+    let mut nonce = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    Ok(format!("vessel-agent-{}", hex::encode(nonce)))
+}
+
 /// Handle a single request.
 #[instrument(skip_all)]
 async fn handle_request(
@@ -955,14 +966,24 @@ async fn handle_request(
 
             // Build the effective command — wrap in systemd-run for cgroup isolation
             let effective_cmd = if crate::has_systemd_run() {
-                // Sanitize agent ID for systemd unit name: replace / with -
-                let unit_id = id.replace('/', "-");
+                // Unit names belong to the user manager, not this socket or
+                // reusable agent ID. Fresh OS entropy separates incarnations,
+                // independent servers and server restarts without lossy ID
+                // sanitization or a counter that resets on startup.
+                let unit = match agent_scope_unit() {
+                    Ok(unit) => unit,
+                    Err(e) => {
+                        return Response::error(format!(
+                            "cannot allocate agent scope identity: {e}"
+                        ));
+                    }
+                };
                 let mut wrapped = vec![
                     "systemd-run".to_string(),
                     "--user".to_string(),
                     "--scope".to_string(),
                     "--collect".to_string(),
-                    format!("--unit=vessel-agent-{unit_id}"),
+                    format!("--unit={unit}"),
                 ];
                 if let Some(ref limit) = wrap_memory_limit {
                     wrapped.extend([
@@ -971,9 +992,9 @@ async fn handle_request(
                         "-p".to_string(),
                         "MemorySwapMax=0".to_string(),
                     ]);
-                    info!(%limit, %id, "Wrapping spawn with systemd-run scope + memory limit");
+                    info!(%limit, %id, %unit, "Wrapping spawn with systemd-run scope + memory limit");
                 } else {
-                    info!(%id, "Wrapping spawn with systemd-run scope");
+                    info!(%id, %unit, "Wrapping spawn with systemd-run scope");
                 }
                 wrapped.push("--".to_string());
                 wrapped.extend(cmd.iter().cloned());

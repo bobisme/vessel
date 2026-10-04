@@ -171,7 +171,10 @@ fn explicit_and_xdg_auto_start_are_independent() {
     explicit.assert_no_server_scope();
     let argv = std::fs::read_to_string(explicit.root.join("systemd.argv"))
         .expect("agent launch must exercise recording systemd shim");
-    assert!(argv.contains("--unit=vessel-agent-only-explicit"));
+    assert!(
+        argv.lines()
+            .any(|arg| arg.starts_with("--unit=vessel-agent-"))
+    );
     assert!(
         !explicit.root.join("vessel.sock").exists(),
         "explicit selection must override XDG default"
@@ -229,4 +232,96 @@ fn missing_absolute_xdg_directory_stays_isolated() {
     );
     assert!(matches!(server.request(&Request::Ping), Response::Pong));
     server.assert_no_server_scope();
+}
+
+#[test]
+fn scope_identity_separates_servers_reuse_and_restarts() {
+    let first = IsolatedServer::new(true);
+    let second = IsolatedServer::new(true);
+    for server in [&first, &second] {
+        server
+            .command()
+            .args([
+                "spawn",
+                "--name",
+                "same/name",
+                "--memory-limit",
+                "64M",
+                "--",
+                "sleep",
+                "1",
+            ])
+            .assert()
+            .success();
+        server
+            .command()
+            .args(["wait", "--exited", "same/name", "--timeout", "5"])
+            .assert()
+            .success();
+    }
+    // Distinct IDs that previously shared the lossy slash-to-hyphen name.
+    first
+        .command()
+        .args(["spawn", "--name", "same-name", "--", "true"])
+        .assert()
+        .success();
+    first
+        .command()
+        .args(["wait", "--exited", "same-name", "--timeout", "5"])
+        .assert()
+        .success();
+    first
+        .command()
+        .args(["spawn", "--name", "same/name", "--", "true"])
+        .assert()
+        .success();
+    first
+        .command()
+        .args(["wait", "--exited", "same/name", "--timeout", "5"])
+        .assert()
+        .success();
+    assert!(matches!(first.request(&Request::Shutdown), Response::Ok));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while first.socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !first.socket.exists(),
+        "old instance must stop before restart"
+    );
+    first
+        .command()
+        .args(["spawn", "--name", "same/name", "--", "true"])
+        .assert()
+        .success();
+    first
+        .command()
+        .args(["wait", "--exited", "same/name", "--timeout", "5"])
+        .assert()
+        .success();
+    let mut units = std::collections::HashSet::new();
+    for server in [&first, &second] {
+        let argv = std::fs::read_to_string(server.root.join("systemd.argv"))
+            .expect("scope shim must record every launch");
+        assert!(
+            argv.lines().any(|arg| arg == "MemoryMax=64M")
+                && argv.lines().any(|arg| arg == "MemorySwapMax=0")
+                && argv.lines().any(|arg| arg == "--scope")
+                && argv.lines().any(|arg| arg == "--collect"),
+            "resource options must survive wrapping"
+        );
+        for unit in argv.lines().filter_map(|arg| arg.strip_prefix("--unit=")) {
+            assert!(unit.starts_with("vessel-agent-"));
+            assert!(unit.len() + ".scope".len() <= 255);
+            assert!(
+                unit.bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            );
+            assert!(
+                units.insert(unit.to_string()),
+                "unit reused across spawn invocations: {unit}"
+            );
+        }
+    }
+    assert_eq!(units.len(), 5, "all wrapped incarnations must be observed");
 }
