@@ -239,7 +239,8 @@ spawn request did not specify it.
 
 - Server auto-starts for most regular commands.
 - `events` and `subscribe` do **not** auto-start (they expect an existing server/session).
-- Default socket path: `/run/user/$UID/vessel.sock` (fallback `/tmp/vessel-$UID.sock`).
+- Default socket path: `$XDG_RUNTIME_DIR/vessel.sock` when `XDG_RUNTIME_DIR` is absolute, including a directory that does not yet exist. Empty or relative values fall back to `/run/user/$UID/vessel.sock` (then `/tmp/vessel-$UID.sock`).
+- The standard per-user socket uses `vessel-server.scope` for daemon survival. Servers using custom sockets, including an isolated `XDG_RUNTIME_DIR`, retain the caller's cgroup and do not compete for that shared scope.
 - Override with `VESSEL_SOCKET` or `--socket`.
 
 ### Logging

@@ -26,6 +26,77 @@ use thiserror::Error;
 
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Probe the socket directly, without `Client::connect`'s server auto-start.
+async fn ping_server(socket_path: &std::path::Path, probe_timeout: Duration) -> Result<(), String> {
+    use crate::runtime::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut request = serde_json::to_vec(&Request::Ping).map_err(|error| error.to_string())?;
+    request.push(b'\n');
+    let mut expected = serde_json::to_vec(&Response::Pong).map_err(|error| error.to_string())?;
+    expected.push(b'\n');
+
+    let probe = async {
+        let mut stream = crate::runtime::net::UnixStream::connect(socket_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(&request)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        // The expected frame has a fixed, tiny size. Never accumulate an
+        // arbitrary line from the socket while checking readiness.
+        let mut response = vec![0; expected.len()];
+        let mut received = 0;
+        while received < response.len() {
+            let count = stream
+                .read(&mut response[received..])
+                .await
+                .map_err(|error| error.to_string())?;
+            if count == 0 {
+                return Err("server closed before completing Pong frame".to_string());
+            }
+            received += count;
+        }
+        if response == expected {
+            Ok(())
+        } else {
+            Err(format!("unexpected readiness frame: {response:?}"))
+        }
+    };
+
+    crate::runtime::time::timeout(probe_timeout, probe)
+        .await
+        .map_err(|_| format!("Ping/Pong probe exceeded {probe_timeout:?}"))?
+}
+
+async fn wait_for_server_ready(socket_path: &std::path::Path) -> Result<(), String> {
+    let deadline = Instant::now() + SERVER_READY_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "no Ping/Pong readiness within {SERVER_READY_TIMEOUT:?}"
+            ));
+        }
+        match ping_server(socket_path, SERVER_PROBE_TIMEOUT.min(remaining)).await {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(format!(
+                    "no Ping/Pong readiness within {SERVER_READY_TIMEOUT:?}; last probe: {error}"
+                ));
+            }
+            Err(_) => {}
+        }
+        let pause =
+            Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
+        crate::runtime::time::sleep(pause).await;
+    }
+}
+
 /// Errors from the test framework.
 #[derive(Debug, Error)]
 pub enum TestError {
@@ -54,6 +125,10 @@ pub struct TestHarness {
 
 impl TestHarness {
     /// Create a new test harness with a unique socket path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the test server does not answer a readiness ping within five seconds.
     pub async fn new() -> Self {
         let socket_path = Self::unique_socket_path();
 
@@ -64,8 +139,9 @@ impl TestHarness {
             let _ = server.run().await;
         });
 
-        // Give server time to start
-        crate::runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path)
+            .await
+            .unwrap_or_else(|error| panic!("TestHarness server startup failed: {error}"));
 
         let client = Client::new(socket_path.clone());
 

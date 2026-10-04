@@ -228,6 +228,10 @@ pub enum Request {
     /// Subscribe to event stream.
     /// Server will send Event responses until the connection is closed.
     Events {
+        /// Replay terminal state at subscription and after receiver lag.
+        /// Intended for finite, ID-filtered lifecycle waits.
+        #[serde(default)]
+        replay_exits: bool,
         /// Filter to specific agent IDs (empty = all agents).
         #[serde(default)]
         filter: Vec<String>,
@@ -697,6 +701,7 @@ mod tests {
             Request::Ping,
             Request::Shutdown,
             Request::Events {
+                replay_exits: false,
                 filter: vec!["agent-1".into()],
                 include_output: true,
             },

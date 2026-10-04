@@ -2,7 +2,7 @@
 //!
 //! Each test uses a unique socket path to avoid conflicts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use vessel::protocol::{AgentState, AttachEndReason};
@@ -10,6 +10,72 @@ use vessel::runtime;
 use vessel::{Client, Request, Response, Server};
 
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Wait for a real Ping/Pong exchange without triggering Client auto-start.
+async fn wait_for_server_ready(socket_path: &Path) {
+    use runtime::io::{AsyncReadExt, AsyncWriteExt};
+
+    let deadline = runtime::time::Instant::now() + SERVER_READY_TIMEOUT;
+    let mut request = serde_json::to_vec(&Request::Ping).expect("serialize Ping");
+    request.push(b'\n');
+    let mut expected = serde_json::to_vec(&Response::Pong).expect("serialize Pong");
+    expected.push(b'\n');
+    loop {
+        let remaining = deadline.saturating_duration_since(runtime::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("server did not answer Ping within {SERVER_READY_TIMEOUT:?}");
+        }
+        let probe_timeout = SERVER_PROBE_TIMEOUT.min(remaining);
+        let probe = async {
+            let mut stream = runtime::net::UnixStream::connect(socket_path)
+                .await
+                .map_err(|error| error.to_string())?;
+
+            stream
+                .write_all(&request)
+                .await
+                .map_err(|error| error.to_string())?;
+
+            // Read only the exact size of the serialized Pong frame, never an
+            // arbitrary newline-delimited response.
+            let mut response = vec![0; expected.len()];
+            let mut received = 0;
+            while received < response.len() {
+                let count = stream
+                    .read(&mut response[received..])
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if count == 0 {
+                    return Err("server closed before completing Pong frame".to_string());
+                }
+                received += count;
+            }
+            if response == expected {
+                Ok(())
+            } else {
+                Err(format!("unexpected readiness frame: {response:?}"))
+            }
+        };
+
+        match runtime::time::timeout(probe_timeout, probe).await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) if runtime::time::Instant::now() >= deadline => panic!(
+                "server did not answer Ping within {SERVER_READY_TIMEOUT:?}; last probe: {error}"
+            ),
+            Ok(Err(_)) => {}
+            Err(_) if runtime::time::Instant::now() >= deadline => panic!(
+                "server did not answer Ping within {SERVER_READY_TIMEOUT:?}; last probe exceeded {probe_timeout:?}"
+            ),
+            Err(_) => {}
+        }
+        let pause = Duration::from_millis(25)
+            .min(deadline.saturating_duration_since(runtime::time::Instant::now()));
+        runtime::time::sleep(pause).await;
+    }
+}
 
 /// Generate a unique socket path for each test.
 fn unique_socket_path() -> PathBuf {
@@ -39,8 +105,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        // Give server time to start
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         // Connect and ping
         let mut client = Client::new(socket_path);
@@ -67,7 +132,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         let mut client = Client::new(socket_path);
 
@@ -142,7 +207,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         let mut client = Client::new(socket_path);
 
@@ -240,7 +305,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         let mut client = Client::new(socket_path);
 
@@ -277,7 +342,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         let mut client = Client::new(socket_path);
 
@@ -359,7 +424,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         let mut client = Client::new(socket_path);
 
@@ -443,7 +508,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         // Spawn an agent using regular client
         let mut client = Client::new(socket_path.clone());
@@ -546,7 +611,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         // Spawn an agent that produces output
         let mut client = Client::new(socket_path.clone());
@@ -633,7 +698,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         // Connect and try to attach to non-existent agent
         let mut stream = runtime::net::UnixStream::connect(&socket_path)
@@ -682,7 +747,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         // Spawn agent
         let mut client = Client::new(socket_path.clone());
@@ -793,7 +858,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         // Spawn agent that will exit quickly
         let mut client = Client::new(socket_path.clone());
@@ -890,7 +955,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         let mut client = Client::new(socket_path);
 
@@ -970,7 +1035,7 @@ vessel::async_test! {
             let _ = server.run().await;
         });
 
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         let mut client = Client::new(socket_path);
 
@@ -1014,7 +1079,7 @@ vessel::async_test! {
             let mut server = Server::new(server_socket);
             let _ = server.run().await;
         });
-        runtime::time::sleep(Duration::from_millis(100)).await;
+        wait_for_server_ready(&socket_path).await;
 
         // Stream 2 MiB with no newline: exceeds the 1 MiB frame cap.
         let mut stream = UnixStream::connect(&socket_path).await.expect("connect");

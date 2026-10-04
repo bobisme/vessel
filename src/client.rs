@@ -45,12 +45,22 @@ pub enum ClientError {
 
 /// Get the default socket path for the vessel server.
 ///
-/// Uses `/run/user/$UID/vessel.sock` if the directory exists (regardless of
-/// whether `XDG_RUNTIME_DIR` is set), falling back to `/tmp/vessel-$UID.sock`.
-/// This ensures all clients resolve to the same path even when environment
-/// variables differ across contexts (e.g., cron, hooks, direct shell).
+/// Uses an absolute `XDG_RUNTIME_DIR` when provided, even if it is missing;
+/// the server creates the directory or reports a local startup failure.
+/// Empty or relative values fall back to `/run/user/$UID/vessel.sock`, then
+/// `/tmp/vessel-$UID.sock` if the standard runtime directory is unavailable.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let runtime_dir = PathBuf::from(runtime_dir);
+        if runtime_dir.is_absolute() {
+            return runtime_dir.join("vessel.sock");
+        }
+    }
+    standard_socket_path()
+}
+
+fn standard_socket_path() -> PathBuf {
     let uid = crate::sys::getuid();
     let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
     if runtime_dir.is_dir() {
@@ -58,6 +68,15 @@ pub fn default_socket_path() -> PathBuf {
     } else {
         PathBuf::from(format!("/tmp/vessel-{uid}.sock"))
     }
+}
+
+/// The fixed user scope belongs only to the standard per-user socket.
+///
+/// Isolated sockets stay in the caller's cgroup rather than competing for
+/// `vessel-server.scope` or escaping a caller's sandbox via the user manager.
+#[must_use]
+pub fn uses_standard_server_scope(socket_path: &Path) -> bool {
+    socket_path == standard_socket_path()
 }
 
 /// Client for the vessel server.
@@ -101,7 +120,7 @@ impl Client {
         }
 
         // Start the server
-        Self::start_server()?;
+        self.start_server()?;
 
         // Try to connect with retries
         for i in 0..50 {
@@ -125,16 +144,16 @@ impl Client {
 
     /// Start the server as a background process.
     ///
-    /// Attempts to launch the server in its own systemd scope so it survives
-    /// the death of the calling pane's cgroup. Falls back to a bare spawn if
-    /// `systemd-run` is not available.
-    fn start_server() -> Result<(), ClientError> {
+    /// For the standard per-user socket, attempts a systemd scope so it
+    /// survives the calling pane's cgroup. Isolated sockets and systems
+    /// without `systemd-run` use a bare background spawn.
+    fn start_server(&self) -> Result<(), ClientError> {
         info!("Starting server...");
 
         let exe = std::env::current_exe().map_err(ClientError::ServerStart)?;
 
         // Try launching in a dedicated systemd scope first
-        if has_systemd_run() {
+        if uses_standard_server_scope(&self.socket_path) && has_systemd_run() {
             info!("Launching server via systemd-run --scope");
             let result = Command::new("systemd-run")
                 .args([
@@ -145,7 +164,12 @@ impl Client {
                     "--",
                 ])
                 .arg(&exe)
+                .arg("--socket")
+                .arg(&self.socket_path)
                 .args(["server", "--daemon"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn();
 
             match result {
@@ -158,8 +182,13 @@ impl Client {
 
         // Fallback: bare spawn (inherits caller's cgroup)
         Command::new(&exe)
+            .arg("--socket")
+            .arg(&self.socket_path)
             .arg("server")
             .arg("--daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(ClientError::ServerStart)?;
 

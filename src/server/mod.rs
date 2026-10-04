@@ -569,7 +569,7 @@ fn send_response(
 /// `EIO` instead of landing on whatever unrelated file inherited the recycled
 /// descriptor number.
 fn dup_pty_fd(agent: &Agent) -> Result<std::os::fd::OwnedFd, String> {
-    nix::unistd::dup(crate::sys::borrow_fd(agent.pty.master_fd()))
+    nix::unistd::dup(&agent.pty.master)
         .map_err(|e| format!("failed to duplicate PTY descriptor: {e}"))
 }
 
@@ -781,10 +781,18 @@ async fn handle_connection(
         if let Request::Events {
             filter,
             include_output,
+            replay_exits,
         } = &request
         {
-            let events_result =
-                handle_events(filter.clone(), *include_output, writer, &event_tx).await;
+            let events_result = handle_events(
+                filter.clone(),
+                *include_output,
+                *replay_exits,
+                writer,
+                &event_tx,
+                &manager,
+            )
+            .await;
 
             match events_result {
                 Ok(()) => {
@@ -1519,19 +1527,39 @@ async fn handle_attach(
 }
 
 /// Handle event streaming - subscribe to agent lifecycle events.
-#[instrument(skip(writer, event_tx))]
+#[instrument(skip(writer, event_tx, manager))]
 async fn handle_events(
     filter: Vec<String>,
     include_output: bool,
+    replay_exits: bool,
     mut writer: OwnedWriteHalf,
     event_tx: &broadcast::Sender<Event>,
+    manager: &Arc<Mutex<AgentManager>>,
 ) -> Result<(), ServerError> {
-    let mut event_rx = event_tx.subscribe();
+    // Subscribe and inspect terminal state under the same lock used by state
+    // transitions. An exit is either in this snapshot or in the receiver.
+    let replay_exits = replay_exits && !filter.is_empty();
+    let (mut event_rx, mut pending) = {
+        let mgr = manager.lock().await;
+        let rx = event_tx.subscribe();
+        let exits = if replay_exits {
+            terminal_events(&mgr, &filter)
+        } else {
+            vec![]
+        };
+        (rx, std::collections::VecDeque::from(exits))
+    };
+    let mut delivered = std::collections::HashSet::new();
 
     info!(?filter, %include_output, "Events subscription started");
 
     loop {
-        match event_rx.recv().await {
+        let next = if let Some(event) = pending.pop_front() {
+            Ok(event)
+        } else {
+            event_rx.recv().await
+        };
+        match next {
             Ok(event) => {
                 // Filter by agent ID if specified
                 let agent_id = match &event {
@@ -1547,6 +1575,15 @@ async fn handle_events(
 
                 // Skip output events if not requested
                 if !include_output && matches!(event, Event::AgentOutput { .. }) {
+                    continue;
+                }
+                if replay_exits && let Event::AgentSpawned { id, .. } = &event {
+                    delivered.remove(id);
+                }
+                if replay_exits
+                    && let Event::AgentExited { id, .. } = &event
+                    && !delivered.insert(id.clone())
+                {
                     continue;
                 }
 
@@ -1570,6 +1607,10 @@ async fn handle_events(
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 // We missed some events - log but continue
                 warn!("Events subscriber lagged, missed {n} events");
+                if replay_exits {
+                    let mgr = manager.lock().await;
+                    pending.extend(terminal_events(&mgr, &filter));
+                }
             }
             Err(broadcast::error::RecvError::Cancelled) => {
                 debug!("Events recv cancelled");
@@ -1584,6 +1625,21 @@ async fn handle_events(
 
     info!("Events subscription ended");
     Ok(())
+}
+
+/// Only finite ID filters can request replay: this bounds per-stream dedup state
+/// and avoids replaying historical lifecycle events to dashboards.
+fn terminal_events(manager: &AgentManager, filter: &[String]) -> Vec<Event> {
+    filter
+        .iter()
+        .filter_map(|id| {
+            let agent = manager.get(id)?;
+            agent.exit_code().map(|code| Event::AgentExited {
+                id: id.clone(),
+                exit_code: Some(code),
+            })
+        })
+        .collect()
 }
 
 /// Run the attach mode I/O bridge.
@@ -1621,9 +1677,7 @@ async fn run_attach_bridge(
                             // Get fd while holding lock to ensure it's valid
                             let mgr = manager.lock().await;
                             if let Some(agent) = mgr.get(agent_id) {
-                                let pty_fd = agent.pty.master_fd();
-                                let borrowed_fd = crate::sys::borrow_fd(pty_fd);
-                                if let Err(e) = nix::unistd::write(borrowed_fd, &input_buf[..n]) {
+                                if let Err(e) = nix::unistd::write(&agent.pty.master, &input_buf[..n]) {
                                     warn!("Failed to write to PTY: {e}");
                                     return Ok(AttachEndReason::Error {
                                         message: format!("PTY write error: {e}"),
@@ -1661,9 +1715,7 @@ async fn run_attach_bridge(
                     }
 
                     // Read from PTY - fd is valid because we hold lock
-                    let pty_fd = agent.pty.master_fd();
-                    let borrowed_fd = crate::sys::borrow_fd(pty_fd);
-                    match nix::unistd::read(borrowed_fd, &mut output_buf) {
+                    match nix::unistd::read(&agent.pty.master, &mut output_buf) {
                         Ok(n) if n > 0 => {
                             let data = &output_buf[..n];
                             // Update transcript and screen
@@ -1733,13 +1785,10 @@ async fn pty_reader_task(manager: Arc<Mutex<AgentManager>>, event_tx: broadcast:
                 }
 
                 // Try to read from the PTY master
-                let fd = agent.pty.master_fd();
                 let mut buf = [0u8; 4096];
 
-                let borrowed_fd = crate::sys::borrow_fd(fd);
-
                 // Non-blocking read
-                match nix::unistd::read(borrowed_fd, &mut buf) {
+                match nix::unistd::read(&agent.pty.master, &mut buf) {
                     Ok(n) if n > 0 => {
                         let data = &buf[..n];
                         agent.transcript.append(data);
@@ -1900,6 +1949,116 @@ impl Drop for UmaskGuard {
 mod tests {
     use super::*;
     use crate::protocol::{PASTE_END, PASTE_START};
+
+    crate::async_test! {
+        async fn lifecycle_stream_replays_and_recovers_lost_exit() {
+            use crate::runtime::io::{AsyncBufReadExt, BufReader};
+            let socket = std::env::temp_dir().join(format!("vessel-event-replay-{}.sock", std::process::id()));
+            let listener = crate::runtime::net::bind_unix_listener(&socket).await.expect("event replay fixture");
+            let client = UnixStream::connect(&socket).await.expect("event replay fixture");
+            let (server, _) = listener.accept().await.expect("event replay fixture");
+            let (_, writer) = server.into_split();
+            let manager = Arc::new(Mutex::new(AgentManager::new()));
+            {
+                let mut mgr = manager.lock().await;
+                for id in ["ready", "later"] {
+                    let command = vec!["true".to_string()];
+                    let process = pty::spawn(&command, 24, 80).expect("event replay fixture");
+                    let mut agent = Agent::new(id.into(), command, None, vec![], None, process, 24, 80, false, false);
+                    if id == "ready" { agent.state = InternalAgentState::Exited { code: 42 }; }
+                    mgr.add(agent);
+                }
+            }
+            let (tx, _) = broadcast::channel(2);
+            let stream_manager = manager.clone();
+            let stream_tx = tx.clone();
+            let stream = crate::runtime::task::spawn(async move {
+                handle_events(vec!["ready".into(), "later".into()], true, true, writer, &stream_tx, &stream_manager).await
+            });
+            let mut reader = BufReader::new(client);
+            let mut line = String::new();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("event replay fixture"), Response::Event(Event::AgentExited { id, exit_code: Some(42) }) if id == "ready"));
+
+            // A frame larger than the socket buffer blocks the writer. Reading
+            // its first byte proves the stream consumed it before we overflow
+            // the receiver, so the lost exit is deterministic.
+            tx.send(Event::AgentOutput { id: "later".into(), data: vec![b'x'; 2 * 1024 * 1024] }).expect("event replay fixture");
+            let mut first = [0_u8; 1];
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_exact(&mut first)).await.expect("event replay fixture").expect("event replay fixture");
+            {
+                let mut mgr = manager.lock().await;
+                mgr.get_mut("later").expect("event replay fixture").state = InternalAgentState::Exited { code: 17 };
+                tx.send(Event::AgentExited { id: "later".into(), exit_code: Some(17) }).expect("event replay fixture");
+                for _ in 0..8 {
+                    tx.send(Event::AgentOutput { id: "unrelated".into(), data: vec![] }).expect("event replay fixture");
+                }
+            }
+            line.clear();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture"); // remainder of output
+            line.clear();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
+            // ready must not be replayed twice when recovering from lag.
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("event replay fixture"), Response::Event(Event::AgentExited { id, exit_code: Some(17) }) if id == "later"));
+            tx.send(Event::AgentSpawned { id: "later".into(), pid: 123, command: vec!["true".into()], labels: vec![] }).expect("event replay fixture");
+            line.clear();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("event replay fixture"), Response::Event(Event::AgentSpawned { .. })));
+            tx.send(Event::AgentExited { id: "later".into(), exit_code: Some(17) }).expect("event replay fixture");
+            line.clear();
+            crate::runtime::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.expect("event replay fixture").expect("event replay fixture");
+            assert!(matches!(serde_json::from_str::<Response>(&line).expect("event replay fixture"), Response::Event(Event::AgentExited { id, exit_code: Some(17) }) if id == "later"));
+            drop(reader);
+            tx.send(Event::AgentOutput { id: "later".into(), data: vec![b'x'] }).expect("event replay fixture");
+            stream.await.expect("event replay fixture").expect("event replay fixture");
+            drop(listener);
+            assert!(!socket.exists());
+        }
+    }
+
+    #[test]
+    fn duplicated_descriptor_survives_agent_drop() {
+        // A pipe makes descriptor lifetime observable without spawning a PTY
+        // child: dropping the agent closes its original write descriptor.
+        let (reader, master) = nix::unistd::pipe().expect("create descriptor lifetime test pipe");
+        let agent = Agent::new(
+            "fd-lifetime".to_string(),
+            vec![],
+            None,
+            vec![],
+            None,
+            crate::pty::PtyProcess {
+                master,
+                pid: nix::unistd::Pid::from_raw(1),
+                size: nix::pty::Winsize {
+                    ws_row: 24,
+                    ws_col: 80,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            },
+            24,
+            80,
+            false,
+            false,
+        );
+        let duplicate =
+            dup_pty_fd(&agent).expect("duplicate agent descriptor before dropping owner");
+        nix::unistd::write(&agent.pty.master, b"a").expect("write through original descriptor");
+        drop(agent);
+        nix::unistd::write(&duplicate, b"b").expect("write through duplicate after owner drop");
+        drop(duplicate);
+        let mut bytes = [0; 2];
+        assert_eq!(
+            nix::unistd::read(&reader, &mut bytes).expect("read both descriptor writes"),
+            2
+        );
+        assert_eq!(&bytes, b"ab");
+        assert_eq!(
+            nix::unistd::read(&reader, &mut bytes).expect("read EOF after both descriptors close"),
+            0
+        );
+    }
 
     #[test]
     fn wraps_text_in_paste_markers() {

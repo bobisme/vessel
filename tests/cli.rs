@@ -4,17 +4,148 @@
 
 use assert_cmd::Command;
 use predicates::prelude::*;
-use std::path::PathBuf;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use vessel::{Request, Response};
 
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Generate a unique socket path for each test.
 fn unique_socket_path() -> PathBuf {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
     PathBuf::from(format!("/tmp/vessel-cli-test-{pid}-{id}.sock"))
+}
+
+/// Check server readiness directly so the probe cannot auto-start a second
+/// server through `Client::connect`.
+async fn ping_server(socket_path: &Path, probe_timeout: Duration) -> Result<(), String> {
+    use vessel::runtime::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut request = serde_json::to_vec(&Request::Ping).map_err(|error| error.to_string())?;
+    request.push(b'\n');
+    let mut expected = serde_json::to_vec(&Response::Pong).map_err(|error| error.to_string())?;
+    expected.push(b'\n');
+
+    let probe = async {
+        let mut stream = vessel::runtime::net::UnixStream::connect(socket_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(&request)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        // The frame length is known from the serialized Pong response, so a
+        // peer cannot make readiness checking allocate an unbounded line.
+        let mut response = vec![0; expected.len()];
+        let mut received = 0;
+        while received < response.len() {
+            let count = stream
+                .read(&mut response[received..])
+                .await
+                .map_err(|error| error.to_string())?;
+            if count == 0 {
+                return Err("server closed before completing Pong frame".to_string());
+            }
+            received += count;
+        }
+        if response == expected {
+            Ok(())
+        } else {
+            Err(format!("unexpected readiness frame: {response:?}"))
+        }
+    };
+
+    vessel::runtime::time::timeout(probe_timeout, probe)
+        .await
+        .map_err(|_| format!("Ping/Pong probe exceeded {probe_timeout:?}"))?
+}
+
+async fn wait_for_server_ready(
+    socket_path: PathBuf,
+    mut child: std::process::Child,
+) -> Result<std::process::Child, (std::process::Child, String)> {
+    let deadline = Instant::now() + SERVER_READY_TIMEOUT;
+    let mut last_error = String::from("server has not answered Ping yet");
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err((
+                    child,
+                    format!(
+                        "server exited before becoming ready (status {status}); last probe: {last_error}"
+                    ),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err((child, format!("failed to inspect server process: {error}")));
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err((
+                child,
+                format!(
+                    "server did not answer Ping within {SERVER_READY_TIMEOUT:?}; last probe: {last_error}"
+                ),
+            ));
+        }
+        match ping_server(&socket_path, SERVER_PROBE_TIMEOUT.min(remaining)).await {
+            Ok(()) => return Ok(child),
+            Err(error) => last_error = error,
+        }
+        if Instant::now() >= deadline {
+            return Err((
+                child,
+                format!(
+                    "server did not answer Ping within {SERVER_READY_TIMEOUT:?}; last probe: {last_error}"
+                ),
+            ));
+        }
+        let pause =
+            Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
+        vessel::runtime::time::sleep(pause).await;
+    }
+}
+
+struct SocketFileCleanup(PathBuf);
+
+impl Drop for SocketFileCleanup {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+#[test]
+fn test_ping_probe_times_out_on_stalled_server() {
+    let socket_path = unique_socket_path();
+    let _cleanup = SocketFileCleanup(socket_path.clone());
+    let _listener = UnixListener::bind(&socket_path).expect("bind stalled readiness fixture");
+    let started = Instant::now();
+
+    let path_for_probe = socket_path.clone();
+    let error = vessel::runtime::task::block_on(async move {
+        ping_server(&path_for_probe, SERVER_PROBE_TIMEOUT).await
+    })
+    .expect_err("stalled server must not be considered ready");
+
+    assert!(
+        error.contains("probe exceeded"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "stalled readiness probe exceeded its bound: {:?}",
+        started.elapsed()
+    );
 }
 
 /// Helper to clean up socket after test.
@@ -50,9 +181,15 @@ impl TestEnv {
             .arg("server")
             .spawn()
             .expect("failed to start server");
-        self.server_process = Some(child);
-        // Give server time to start
-        std::thread::sleep(Duration::from_millis(200));
+        let result =
+            vessel::runtime::task::block_on(wait_for_server_ready(self.socket_path.clone(), child));
+        match result {
+            Ok(child) => self.server_process = Some(child),
+            Err((child, error)) => {
+                self.server_process = Some(child);
+                panic!("{error}");
+            }
+        }
     }
 
     fn vessel(&self) -> Command {
@@ -884,6 +1021,50 @@ fn test_wait_combined_conditions() {
 // ============================================================================
 // wait --exited tests
 // ============================================================================
+
+#[test]
+fn test_immediate_exits_and_dependencies() {
+    let mut env = TestEnv::new();
+    env.start_server();
+    for index in 0..12 {
+        let name = format!("immediate-{index}");
+        env.vessel()
+            .args(["spawn", "--name", &name, "--", "sh", "-c", "exit 42"])
+            .assert()
+            .success();
+        env.vessel()
+            .args(["wait", "--exited", &name, "--timeout", "5"])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .code(42);
+        let dependent = format!("dependent-{index}");
+        let source = format!("after-source-{index}");
+        env.vessel()
+            .args([
+                "spawn",
+                "--name",
+                &source,
+                "--",
+                "sh",
+                "-c",
+                "sleep 0.03; exit 42",
+            ])
+            .assert()
+            .success();
+        env.vessel()
+            .args([
+                "spawn", "--name", &dependent, "--after", &source, "--", "true",
+            ])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .success();
+        env.vessel()
+            .args(["wait", "--exited", &dependent, "--timeout", "5"])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .success();
+    }
+}
 
 #[test]
 fn test_wait_exited() {

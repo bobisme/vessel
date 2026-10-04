@@ -43,6 +43,31 @@ enum DetachState {
     SawPrefix,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetachAction {
+    Buffer,
+    Forward(u8),
+    ForwardPair(u8, u8),
+    Detach,
+}
+
+const fn transition_detach_state(
+    state: DetachState,
+    byte: u8,
+    prefix: u8,
+    detach_key: u8,
+) -> (DetachState, DetachAction) {
+    match state {
+        DetachState::Normal if byte == prefix => (DetachState::SawPrefix, DetachAction::Buffer),
+        DetachState::Normal => (DetachState::Normal, DetachAction::Forward(byte)),
+        DetachState::SawPrefix if byte == detach_key => (DetachState::Normal, DetachAction::Detach),
+        DetachState::SawPrefix if byte == prefix => {
+            (DetachState::Normal, DetachAction::Forward(prefix))
+        }
+        DetachState::SawPrefix => (DetachState::Normal, DetachAction::ForwardPair(prefix, byte)),
+    }
+}
+
 /// Configuration for attach mode.
 pub struct AttachConfig {
     /// Agent ID (needed for resize requests).
@@ -386,30 +411,24 @@ async fn run_io_bridge(
                 // Process input for detach sequence
                 let mut to_send = Vec::with_capacity(n);
                 for &byte in &input_buf[..n] {
-                    match detach_state {
-                        DetachState::Normal => {
-                            if byte == config.detach_prefix {
-                                detach_state = DetachState::SawPrefix;
-                            } else {
-                                to_send.push(byte);
-                            }
+                    let (next_state, action) = transition_detach_state(
+                        detach_state,
+                        byte,
+                        config.detach_prefix,
+                        config.detach_key,
+                    );
+                    detach_state = next_state;
+                    match action {
+                        DetachAction::Buffer => {}
+                        DetachAction::Forward(byte) => to_send.push(byte),
+                        DetachAction::ForwardPair(first, second) => {
+                            to_send.push(first);
+                            to_send.push(second);
                         }
-                        DetachState::SawPrefix => {
-                            if byte == config.detach_key {
-                                // Detach!
-                                debug!("Detach sequence received");
-                                send_detach(stream)?;
-                                return Ok(AttachEndReason::Detached);
-                            } else if byte == config.detach_prefix {
-                                // Double prefix = send one prefix
-                                to_send.push(config.detach_prefix);
-                                // Stay in SawPrefix state in case this is start of new sequence
-                            } else {
-                                // Not a detach - send the prefix and this byte
-                                to_send.push(config.detach_prefix);
-                                to_send.push(byte);
-                                detach_state = DetachState::Normal;
-                            }
+                        DetachAction::Detach => {
+                            debug!("Detach sequence received");
+                            send_detach(stream)?;
+                            return Ok(AttachEndReason::Detached);
                         }
                     }
                 }
@@ -474,6 +493,30 @@ fn send_detach(stream: &mut UnixStream) -> Result<(), AttachError> {
 mod tests {
     use super::*;
 
+    fn process_chunks(chunks: &[&[u8]], config: &AttachConfig) -> (Vec<u8>, bool) {
+        let mut state = DetachState::Normal;
+        let mut output = Vec::new();
+
+        for chunk in chunks {
+            for &byte in *chunk {
+                let (next_state, action) =
+                    transition_detach_state(state, byte, config.detach_prefix, config.detach_key);
+                state = next_state;
+                match action {
+                    DetachAction::Buffer => {}
+                    DetachAction::Forward(byte) => output.push(byte),
+                    DetachAction::ForwardPair(first, second) => {
+                        output.push(first);
+                        output.push(second);
+                    }
+                    DetachAction::Detach => return (output, true),
+                }
+            }
+        }
+
+        (output, false)
+    }
+
     #[test]
     fn test_attach_config_new() {
         let config = AttachConfig::new("test-agent".to_string());
@@ -481,5 +524,47 @@ mod tests {
         assert_eq!(config.detach_prefix, 0x07); // Ctrl+G
         assert_eq!(config.detach_key, b'd');
         assert!(!config.readonly);
+    }
+
+    #[test]
+    fn detach_sequence_works_across_input_chunks() {
+        let config = AttachConfig::new("test-agent".to_string());
+        let (output, detached) = process_chunks(&[b"hello\x07", b"d"], &config);
+
+        assert_eq!(output, b"hello");
+        assert!(detached);
+    }
+
+    #[test]
+    fn doubled_default_prefix_then_detach_key_are_literal() {
+        let config = AttachConfig::new("test-agent".to_string());
+        let (output, detached) = process_chunks(&[b"\x07", b"\x07", b"d"], &config);
+
+        assert_eq!(output, b"\x07d");
+        assert!(!detached);
+    }
+
+    #[test]
+    fn non_detach_byte_after_prefix_forwards_both_bytes() {
+        let config = AttachConfig::new("test-agent".to_string());
+        let (output, detached) = process_chunks(&[b"\x07x"], &config);
+
+        assert_eq!(output, b"\x07x");
+        assert!(!detached);
+    }
+
+    #[test]
+    fn custom_prefix_supports_literal_pair_and_detach() {
+        let mut config = AttachConfig::new("test-agent".to_string());
+        config.detach_prefix = b'~';
+        config.detach_key = b'q';
+
+        let (literal, detached) = process_chunks(&[b"~~q"], &config);
+        assert_eq!(literal, b"~q");
+        assert!(!detached);
+
+        let (output, detached) = process_chunks(&[b"~", b"q"], &config);
+        assert!(output.is_empty());
+        assert!(detached);
     }
 }

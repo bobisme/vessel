@@ -5,16 +5,20 @@
 
 #![allow(unsafe_code)]
 
-use std::os::fd::{BorrowedFd, RawFd};
-
 /// Get the current user's UID.
 #[must_use]
 pub fn getuid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// Send a signal to a process.
+/// Send a signal to a single process, rejecting process-group selectors.
 pub fn kill(pid: i32, sig: i32) -> std::io::Result<()> {
+    if pid <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "process ID must be positive",
+        ));
+    }
     let ret = unsafe { libc::kill(pid as libc::pid_t, sig) };
     if ret == 0 {
         Ok(())
@@ -33,21 +37,6 @@ pub fn page_size() -> u64 {
     size
 }
 
-/// Borrow a raw file descriptor.
-///
-/// # Safety contract
-///
-/// The caller must ensure `fd` is a valid, open file descriptor for the
-/// lifetime of the returned `BorrowedFd`.  This wrapper exists so that
-/// call-sites outside this module don't need `unsafe` blocks.
-#[must_use]
-pub const fn borrow_fd(fd: RawFd) -> BorrowedFd<'static> {
-    // SAFETY: Callers are responsible for ensuring fd validity.
-    // The 'static lifetime is technically a lie — callers must ensure
-    // the fd outlives any use of the BorrowedFd.
-    unsafe { BorrowedFd::borrow_raw(fd) }
-}
-
 /// Query the terminal size (rows, cols) of stdout.
 #[must_use]
 pub fn terminal_size() -> Option<(u16, u16)> {
@@ -61,5 +50,43 @@ pub fn terminal_size() -> Option<(u16, u16)> {
         Some((ws.ws_row, ws.ws_col))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kill;
+
+    #[test]
+    fn rejects_process_group_selectors() {
+        // Signal zero probes existence without delivering any signal, even if
+        // this regression accidentally reaches libc.
+        for pid in [i32::MIN, -1, 0] {
+            assert_eq!(
+                kill(pid, 0)
+                    .expect_err("group selectors must be rejected")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn signals_single_child() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn signal test child");
+        let pid = i32::try_from(child.id()).expect("child PID fits i32");
+        kill(pid, 0).expect("child exists before signalling");
+        let result = kill(pid, libc::SIGTERM);
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().expect("reap signal test child");
+        result.expect("deliver SIGTERM to the child");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 }

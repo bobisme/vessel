@@ -6,7 +6,7 @@ use crate::protocol::{ExitReason, RecordedCommand, ResourceLimits};
 use crate::pty::PtyProcess;
 use crate::runtime::sync::Mutex;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Internal agent state (different from `protocol::AgentState` for internal tracking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,17 +127,13 @@ impl Agent {
     }
 
     /// Check if the agent has exceeded its timeout.
-    /// Uses millisecond precision to avoid early triggering.
+    /// The timeout fires when elapsed time is at least the configured duration.
     #[must_use]
     pub fn is_timed_out(&self) -> bool {
-        if let Some(limits) = self.limits
-            && let Some(timeout_secs) = limits.timeout
-        {
-            // Convert to millis for precision - timeout fires when elapsed >= timeout
-            let timeout_millis = timeout_secs * 1000;
-            return self.started_at.elapsed().as_millis() as u64 >= timeout_millis;
-        }
-        false
+        timeout_elapsed(
+            self.started_at.elapsed(),
+            self.limits.and_then(|limits| limits.timeout),
+        )
     }
 
     /// Check if SIGKILL should be sent (SIGTERM grace period expired).
@@ -178,5 +174,42 @@ impl Agent {
             AgentState::Exited { code } => Some(code),
             AgentState::Running => None,
         }
+    }
+}
+
+fn timeout_elapsed(elapsed: Duration, timeout_secs: Option<u64>) -> bool {
+    timeout_secs.is_some_and(|seconds| elapsed >= Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timeout_elapsed;
+    use std::time::Duration;
+
+    #[test]
+    fn maximum_timeout_does_not_overflow_or_expire_early() {
+        assert!(!timeout_elapsed(Duration::ZERO, Some(u64::MAX)));
+    }
+
+    #[test]
+    fn zero_timeout_expires_immediately() {
+        assert!(timeout_elapsed(Duration::ZERO, Some(0)));
+    }
+
+    #[test]
+    fn missing_timeout_never_expires() {
+        assert!(!timeout_elapsed(Duration::from_secs(u64::MAX), None));
+    }
+
+    #[test]
+    fn ordinary_timeout_expires_at_deadline() {
+        let deadline = Duration::from_secs(12);
+        let just_before_deadline = Duration::from_secs(11) + Duration::from_nanos(999_999_999);
+        assert!(!timeout_elapsed(just_before_deadline, Some(12)));
+        assert!(timeout_elapsed(deadline, Some(12)));
+        assert!(timeout_elapsed(
+            deadline + Duration::from_nanos(1),
+            Some(12)
+        ));
     }
 }

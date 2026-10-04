@@ -281,7 +281,11 @@ async fn run_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // When running as --daemon, escape into our own systemd scope so that
     // killing the originating pane/terminal doesn't take us down.
-    if daemon && !in_vessel_scope() && vessel::has_systemd_run() {
+    if daemon
+        && vessel::client::uses_standard_server_scope(&socket_path)
+        && !in_vessel_scope()
+        && vessel::has_systemd_run()
+    {
         tracing::info!("Re-execing into vessel-server.scope via systemd-run");
         let exe = std::env::current_exe()?;
         let status = std::process::Command::new("systemd-run")
@@ -293,7 +297,8 @@ async fn run_server(
                 "--",
             ])
             .arg(&exe)
-            .args(["--socket", socket_path.to_str().unwrap_or_default()])
+            .arg("--socket")
+            .arg(&socket_path)
             .arg("server")
             .arg("--daemon")
             .status()?;
@@ -1613,6 +1618,7 @@ async fn run_client(
                     let mut reader = BufReader::new(reader);
 
                     let events_request = Request::Events {
+                        replay_exits: true,
                         filter: pending.iter().cloned().collect(),
                         include_output: false,
                     };
@@ -2270,6 +2276,7 @@ async fn run_events_command(
 
     // Send events request
     let request = Request::Events {
+        replay_exits: false,
         filter,
         include_output,
     };
@@ -2364,6 +2371,7 @@ async fn run_subscribe_command(
 
     // Subscribe to events (include output, filter to our agents)
     let request = Request::Events {
+        replay_exits: false,
         filter: filter_ids.clone(),
         include_output: true,
     };
@@ -2721,6 +2729,7 @@ async fn run_view_event_loop(
 
     // Subscribe to events (no output, just lifecycle)
     let request = Request::Events {
+        replay_exits: false,
         filter: vec![],
         include_output: false,
     };
@@ -2893,7 +2902,12 @@ async fn wait_for_dependencies(
 
     // Subscribe to events with output (needed for pattern matching)
     let events_request = Request::Events {
-        filter: vec![], // All agents
+        replay_exits: true,
+        filter: waiting_for_exit
+            .iter()
+            .chain(waiting_for_pattern.keys())
+            .cloned()
+            .collect(),
         include_output: !waiting_for_pattern.is_empty(),
     };
     let mut json = serde_json::to_string(&events_request)?;
@@ -3306,12 +3320,18 @@ async fn run_resize_panes_command(
     // Some TUI programs (like btop) need this extra signal to reliably redraw
     for (agent_id, (_, _)) in &pane_sizes {
         if let Some(&pid) = agent_pids.get(agent_id) {
-            // Send SIGWINCH (28) to the process. Process IDs always fit in a
-            // positive i32 on supported platforms, so this cast never wraps.
-            #[allow(clippy::cast_possible_wrap)]
-            let signed_pid = pid as i32;
-            let _ = vessel::sys::kill(signed_pid, libc::SIGWINCH);
-            tracing::debug!("Sent SIGWINCH to {} (pid {})", agent_id, pid);
+            match i32::try_from(pid) {
+                Ok(signed_pid) => match vessel::sys::kill(signed_pid, libc::SIGWINCH) {
+                    Ok(()) => tracing::debug!("Sent SIGWINCH to {} (pid {})", agent_id, pid),
+                    Err(e) => tracing::warn!(
+                        "Failed to send SIGWINCH to {} (pid {}): {}",
+                        agent_id,
+                        pid,
+                        e
+                    ),
+                },
+                Err(e) => tracing::warn!("Invalid PID for {} (pid {}): {}", agent_id, pid, e),
+            }
         }
     }
 
