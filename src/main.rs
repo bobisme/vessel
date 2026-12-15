@@ -266,6 +266,7 @@ async fn main_inner() {
     let result = match cli.command {
         Command::Server { daemon } => run_server(socket_path, daemon).await,
         Command::Doctor => run_doctor(socket_path).await,
+        Command::Gui { args } => run_gui(&socket_path, &args),
         cmd => run_client(socket_path, cmd).await,
     };
 
@@ -537,6 +538,48 @@ fn handle_send_response(
         Response::Error { message } => Err(message.into()),
         _ => Err("unexpected response".into()),
     }
+}
+
+/// `vessel gui`: replace this process with vessel-ui, pointed at our socket.
+/// vessel-ui waits for a server itself, so this neither checks for nor starts
+/// one.
+fn run_gui(
+    socket_path: &std::path::Path,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::CommandExt;
+    let Some(bin) = find_vessel_ui() else {
+        return Err(
+            "vessel-ui is not installed. Install it with `cargo install vessel-ui` \
+                    (https://github.com/bobisme/vessel-ui)."
+                .into(),
+        );
+    };
+    // exec only returns on failure.
+    let err = std::process::Command::new(&bin)
+        .args(args)
+        .env("VESSEL_SOCKET", socket_path)
+        .exec();
+    Err(format!("cannot run {}: {err}", bin.display()).into())
+}
+
+/// The vessel-ui binary: the first on PATH, else cargo's bin directory (which
+/// is not always on PATH for GUI launchers).
+fn find_vessel_ui() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path_dirs: Vec<std::path::PathBuf> =
+        std::env::var_os("PATH").map_or_else(Vec::new, |p| std::env::split_paths(&p).collect());
+    let cargo_bin = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")))
+        .map(|c| c.join("bin"));
+    path_dirs
+        .into_iter()
+        .chain(cargo_bin)
+        .map(|dir| dir.join("vessel-ui"))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 #[allow(clippy::too_many_lines)] // Command dispatch function, splitting would reduce clarity
@@ -1502,6 +1545,7 @@ async fn run_client(
         Command::Attach { .. }
         | Command::Server { .. }
         | Command::Doctor
+        | Command::Gui { .. }
         | Command::Events { .. }
         | Command::Subscribe { .. }
         | Command::View { .. }

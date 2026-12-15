@@ -690,6 +690,21 @@ SUBAGENT WORKFLOW:
         format: String,
     },
 
+    /// Open vessel-ui: a GPU window with every agent's live screen.
+    ///
+    /// Runs `vessel-ui` (from PATH or ~/.cargo/bin) against the same socket as
+    /// this command. The remaining arguments go to vessel-ui; see
+    /// `vessel-ui --help`. Install it with `cargo install vessel-ui`.
+    Gui {
+        /// Arguments for vessel-ui (for example `-l project:x` or `--zoom ID`).
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "VESSEL_UI_ARGS"
+        )]
+        args: Vec<String>,
+    },
+
     /// Launch a tmux viewer showing all agents.
     View {
         /// Multiplexer to use (currently only tmux is supported).

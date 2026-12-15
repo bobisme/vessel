@@ -17,6 +17,8 @@ It is designed for AI orchestrators, test harnesses, and automation systems that
 - Linux with Unix sockets + PTY support
 - Rust 1.85+ (for building from source)
 - `tmux` (optional, only for `vessel view`)
+- [vessel-ui](https://github.com/bobisme/vessel-ui) (optional, only for
+  `vessel gui`: `cargo install vessel-ui`)
 
 ## Install
 
@@ -176,7 +178,13 @@ vessel attach worker --readonly
 vessel view
 vessel view --mode windows
 vessel view --label batch
+vessel gui                    # every agent's screen in one GPU window
+vessel gui -l batch           # arguments after `gui` go to vessel-ui
 ```
+
+`vessel gui` runs [vessel-ui](https://github.com/bobisme/vessel-ui) on the
+same socket. Unlike `view`, it never attaches to agents, so it cannot take
+output from an open `vessel view`. It needs `cargo install vessel-ui`.
 
 ### One-off command execution
 

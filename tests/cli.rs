@@ -457,6 +457,91 @@ fn test_version() {
         .stdout(predicate::str::contains("vessel"));
 }
 
+/// A fresh, empty directory for one test, removed when dropped.
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("vessel-cli-gui-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A stand-in vessel-ui that prints its socket and arguments.
+fn fake_vessel_ui(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("vessel-ui");
+    std::fs::write(&bin, "#!/bin/sh\necho \"socket=$VESSEL_SOCKET args=$*\"\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn test_gui_runs_vessel_ui_with_our_socket_and_args() {
+    let dir = TestDir::new();
+    fake_vessel_ui(dir.path());
+    let socket = dir.path().join("custom.sock");
+    Command::cargo_bin("vessel")
+        .unwrap()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("CARGO_HOME", dir.path().join("no-cargo"))
+        .args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "gui",
+            "-l",
+            "project:x",
+            "--zoom",
+            "a",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "socket={} args=-l project:x --zoom a",
+            socket.display()
+        )));
+}
+
+#[test]
+fn test_gui_finds_vessel_ui_in_cargo_bin_when_not_on_path() {
+    let dir = TestDir::new();
+    let cargo_bin = dir.path().join("cargo").join("bin");
+    std::fs::create_dir_all(&cargo_bin).unwrap();
+    fake_vessel_ui(&cargo_bin);
+    Command::cargo_bin("vessel")
+        .unwrap()
+        .env("PATH", "/usr/bin:/bin")
+        .env("CARGO_HOME", dir.path().join("cargo"))
+        .args(["gui"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("socket="));
+}
+
+#[test]
+fn test_gui_without_vessel_ui_says_how_to_install_it() {
+    let dir = TestDir::new();
+    Command::cargo_bin("vessel")
+        .unwrap()
+        .env("PATH", dir.path())
+        .env("CARGO_HOME", dir.path().join("no-cargo"))
+        .args(["gui"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cargo install vessel-ui"));
+}
+
 #[test]
 fn test_spawn_help() {
     Command::cargo_bin("vessel")
