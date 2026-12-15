@@ -692,10 +692,16 @@ SUBAGENT WORKFLOW:
 
     /// Open vessel-ui: a GPU window with every agent's live screen.
     ///
-    /// Runs `vessel-ui` (from PATH or ~/.cargo/bin) against the same socket as
-    /// this command. The remaining arguments go to vessel-ui; see
-    /// `vessel-ui --help`. Install it with `cargo install vessel-ui`.
+    /// Starts `vessel-ui` (from PATH or ~/.cargo/bin) in the background
+    /// against the same socket as this command, so the terminal stays free.
+    /// The remaining arguments go to vessel-ui; see `vessel-ui --help`.
+    /// Install it with `cargo install vessel-ui`.
     Gui {
+        /// Run vessel-ui in the foreground and wait for it to exit (shows its
+        /// errors and log).
+        #[arg(long)]
+        wait: bool,
+
         /// Arguments for vessel-ui (for example `-l project:x` or `--zoom ID`).
         #[arg(
             trailing_var_arg = true,

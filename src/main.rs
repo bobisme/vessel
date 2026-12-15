@@ -266,7 +266,7 @@ async fn main_inner() {
     let result = match cli.command {
         Command::Server { daemon } => run_server(socket_path, daemon).await,
         Command::Doctor => run_doctor(socket_path).await,
-        Command::Gui { args } => run_gui(&socket_path, &args),
+        Command::Gui { wait, args } => run_gui(&socket_path, wait, &args),
         cmd => run_client(socket_path, cmd).await,
     };
 
@@ -545,6 +545,7 @@ fn handle_send_response(
 /// one.
 fn run_gui(
     socket_path: &std::path::Path,
+    wait: bool,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
@@ -555,12 +556,45 @@ fn run_gui(
                 .into(),
         );
     };
-    // exec only returns on failure.
-    let err = std::process::Command::new(&bin)
-        .args(args)
-        .env("VESSEL_SOCKET", socket_path)
-        .exec();
-    Err(format!("cannot run {}: {err}", bin.display()).into())
+    // vessel-ui has no --wait of its own, so `vessel gui -l x --wait` means
+    // ours too (clap gives every word after the first vessel-ui one to it).
+    let wait = wait || args.iter().any(|a| a == "--wait");
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--wait")
+        .collect();
+    let mut command = std::process::Command::new(&bin);
+    command.args(&args).env("VESSEL_SOCKET", socket_path);
+    if wait || gui_prints_and_exits(&args) {
+        // exec only returns on failure.
+        let err = command.exec();
+        return Err(format!("cannot run {}: {err}", bin.display()).into());
+    }
+    // Its own process group keeps the window open when this terminal sends
+    // Ctrl+C or closes.
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| format!("cannot run {}: {err}", bin.display()))?;
+    println!(
+        "Opened vessel-ui on {} (pid {}). Use `vessel gui --wait` to see its output.",
+        socket_path.display(),
+        child.id()
+    );
+    Ok(())
+}
+
+/// Whether these vessel-ui arguments only print something (help, version) or
+/// render one frame and exit: such a run stays in the foreground, or its
+/// output would be lost.
+fn gui_prints_and_exits(args: &[&str]) -> bool {
+    args.iter().any(|a| {
+        matches!(*a, "-h" | "--help" | "-V" | "--version" | "--shot") || a.starts_with("--shot=")
+    })
 }
 
 /// The vessel-ui binary: the first on PATH, else cargo's bin directory (which

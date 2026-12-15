@@ -479,16 +479,36 @@ impl Drop for TestDir {
     }
 }
 
-/// A stand-in vessel-ui that prints its socket and arguments.
+/// A stand-in vessel-ui that prints its socket and arguments, and also writes
+/// them to `ran` beside itself (a detached run has no stdout).
 fn fake_vessel_ui(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("vessel-ui");
-    std::fs::write(&bin, "#!/bin/sh\necho \"socket=$VESSEL_SOCKET args=$*\"\n").unwrap();
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\nline=\"socket=$VESSEL_SOCKET args=$*\"\necho \"$line\"\n\
+         echo \"$line\" > \"$(dirname \"$0\")/ran\"\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The line the fake vessel-ui in `dir` recorded, waiting up to 10 s for it.
+fn fake_vessel_ui_run(dir: &Path) -> String {
+    let ran = dir.join("ran");
+    for _ in 0..200 {
+        if let Ok(line) = std::fs::read_to_string(&ran)
+            && line.ends_with('\n')
+        {
+            return line.trim_end().to_string();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("vessel-ui was not started");
+}
+
 #[test]
-fn test_gui_runs_vessel_ui_with_our_socket_and_args() {
+fn test_gui_starts_vessel_ui_detached_with_our_socket_and_args() {
     let dir = TestDir::new();
     fake_vessel_ui(dir.path());
     let socket = dir.path().join("custom.sock");
@@ -507,10 +527,51 @@ fn test_gui_runs_vessel_ui_with_our_socket_and_args() {
         ])
         .assert()
         .success()
+        .stdout(predicate::str::contains("Opened vessel-ui"))
+        .stdout(predicate::str::contains("socket=").not());
+    assert_eq!(
+        fake_vessel_ui_run(dir.path()),
+        format!("socket={} args=-l project:x --zoom a", socket.display())
+    );
+}
+
+#[test]
+fn test_gui_wait_runs_vessel_ui_in_the_foreground() {
+    let dir = TestDir::new();
+    fake_vessel_ui(dir.path());
+    let socket = dir.path().join("custom.sock");
+    Command::cargo_bin("vessel")
+        .unwrap()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("CARGO_HOME", dir.path().join("no-cargo"))
+        .args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "gui",
+            "--wait",
+            "-l",
+            "x",
+        ])
+        .assert()
+        .success()
         .stdout(predicate::str::contains(format!(
-            "socket={} args=-l project:x --zoom a",
+            "socket={} args=-l x",
             socket.display()
         )));
+}
+
+#[test]
+fn test_gui_keeps_vessel_ui_version_in_the_foreground() {
+    let dir = TestDir::new();
+    fake_vessel_ui(dir.path());
+    Command::cargo_bin("vessel")
+        .unwrap()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("CARGO_HOME", dir.path().join("no-cargo"))
+        .args(["gui", "--", "--version"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("args=--version"));
 }
 
 #[test]
@@ -525,8 +586,8 @@ fn test_gui_finds_vessel_ui_in_cargo_bin_when_not_on_path() {
         .env("CARGO_HOME", dir.path().join("cargo"))
         .args(["gui"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("socket="));
+        .success();
+    assert!(fake_vessel_ui_run(&cargo_bin).starts_with("socket="));
 }
 
 #[test]

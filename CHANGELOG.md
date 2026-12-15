@@ -4,9 +4,10 @@
 
 ### Added
 - `vessel gui` opens [vessel-ui](https://github.com/bobisme/vessel-ui), a GPU
-  window with every agent's live screen, on the same socket. Arguments after
-  `gui` go to vessel-ui. Without vessel-ui installed, it says how to install
-  it and exits 1.
+  window with every agent's live screen, on the same socket. It starts
+  vessel-ui in the background and returns, like `bn gui`; `--wait` keeps it
+  in the foreground. Arguments after `gui` go to vessel-ui. Without vessel-ui
+  installed, it says how to install it and exits 1.
 
 ## [0.18.2] — 2026-09-04
 
